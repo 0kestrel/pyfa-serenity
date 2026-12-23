@@ -39,7 +39,28 @@
 | `tools/serenity/` | **新增** 数据构建与校验工具链（见下） |
 | `docs/serenity/` | **新增** 本项目的过程文档（需求 / 设计 / 技术方案 / 验收报告 / 数据源说明） |
 
-> 说明：`eve.db` 被 `.gitignore` 忽略（约 86 MB），需用 `tools/serenity/` 从原始数据自行构建，或下载 Release 里的成品。
+> 说明：`eve.db`（约 86 MB）被 `.gitignore` 忽略，不进源码树。
+> 成品可从 **[Releases](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity)** 下载：
+> `pyfa-serenity-2.71.0-win.zip`（Windows 交付包，解压即用）与 `eve.db`（单独的数据文件，可替换）。
+> 要自行重建，见下方「构建」一节。
+
+## 下载 / 安装（Windows）
+
+1. 打开 [Releases · v2.71.0-serenity](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity)
+2. 下载 `pyfa-serenity-2.71.0-win.zip`（126,104,619 B）
+3. 解压整个 `pyfa-serenity-2.71.0-win` 文件夹（**不要**放进 `C:\Program Files`，pyfa 要在同目录写配置）
+4. 双击 `pyfa.exe` —— 首次启动会解压图标缓存，慢 20–40 秒属正常
+5. 界面中文，数据版本在 About / 关于 → EVE Data Version 显示 `3866423`
+
+只换数据不换程序：从 Release 下 `eve.db`，覆盖 `pyfa.exe` 同级的 `eve.db`，重启即可。
+
+### 校验和
+
+```
+eve.db                        89,858,048 B  7b5b356f74b007ba38ad1c0f7a20d31bc2cc96bd8cb40039f570877d98a84add
+pyfa-serenity-2.71.0-win.zip 126,104,619 B  fb893a68f38f13fb55cc3361f2c02849d862c3a217c691b777673004b3e4c0c0
+pyfa.exe（包内）              17,502,880 B   f9eaf619cf94a68533ac28e3d68943ce2fe25cd90b92056d72210bd633ae7c40
+```
 
 ## 目录
 
