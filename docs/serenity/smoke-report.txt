@@ -1,0 +1,26 @@
+pyfa-serenity · headless smoke check
+==============================================================================
+DB:            C:\Users\Administrator\WorkBuddy\2026-12-14-22-18-11\pyfa-src\eve.db (89858048 字节, sha256 7b5b356f74b007ba…)
+pyfa-src:      C:\Users\Administrator\WorkBuddy\2026-12-14-22-18-11\pyfa-src
+exe-dir:       C:\Users\Administrator\WorkBuddy\2026-12-14-22-18-11\deliverables\pyfa-serenity-2.71.0-win
+Python:        3.13.14
+耗时:            2.72s
+------------------------------------------------------------------------------
+ID    断言                                             结果    实测
+------------------------------------------------------------------------------
+A0    locale 生效（eos.config.lang == '_zh'）            PASS  '_zh'
+A1    Item(587) name=裂谷级 / typeName=Rifter           PASS  裂谷级 / Rifter
+A2    group.name/displayName/category.name 非空        PASS  Frigate / 护卫舰 / Ship
+A3    属性条数>50 且 maxVelocity≈365(±1)                  PASS  attrs=96 maxVelocity=365.0
+A4    reqskills 解 JSON 后含 {3329:1}                   PASS  {"3329": 1}
+A5    随机 200 个 type 查询无异常                            PASS  ok
+A6    市场组 3 节点 parent 链可走                            PASS  101(频率晶体) < 11(军火和弹药) | 380(微型) < 141(立体炸弹) < 9(舰船装备) | 441(米玛塔尔) < 437(后勤舰) < 1368(高级巡洋舰)
+A7    中文搜索命中 & 英文搜索命中                                PASS  getItem(en)=587 search(zh)=100 search(en)=100
+A10   衍生型号：变体数>=2 且元分组>=3                            PASS  根=2046 损伤控制 I 变体=17 分组=6(官员×8/势力×3/故事线×2/一级科技×2/异变×1/二级科技×1)
+A8    exe/eve.db/lang.mo 存在且 eve.db 同 sha256         PASS  missing=— same_db=True
+A9    eve.db 启动前后 sha256 一致                          PASS  7b5b356f74b007ba
+------------------------------------------------------------------------------
+备注
+  - getItem('裂谷级') 返回 None 属上游设计：queries.py 按 Item.typeName（英文列）精确匹配，中文入口是 searchItems（M2 已加 typeName OR 分支）。不作为失败项。
+------------------------------------------------------------------------------
+结论: PASS — 11/11 PASS
