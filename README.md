@@ -46,8 +46,10 @@
 
 ## 下载 / 安装（Windows）
 
+**2026-12-26 Windows 修复**：[2690ccb](https://github.com/0kestrel/pyfa-serenity/commit/2690ccbbab4efb6c0417e3089b240679126772d2) 补齐 6 艘国服 ★ 舰船的 17 项效果，修正 ★Tiamat 能量中和器与掠能器的吸取量、最佳射程和失准范围。旧版用户请重新下载下方 ZIP，完整解压到新目录后启动新版 `pyfa.exe`。只替换 `eve.db` 无法获得本次修复。
+
 1. 打开 [Releases · v2.71.0-serenity](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity)
-2. 下载 `pyfa-serenity-2.71.0-win.zip`（126,104,619 B）
+2. 下载 `pyfa-serenity-2.71.0-win.zip`（126,110,281 B）
 3. 解压整个 `pyfa-serenity-2.71.0-win` 文件夹（**不要**放进 `C:\Program Files`，pyfa 要在同目录写配置）
 4. 双击 `pyfa.exe` —— 首次启动会解压图标缓存，慢 20–40 秒属正常
 5. 界面中文，数据版本在 About / 关于 → EVE Data Version 显示 `3866423`
@@ -58,8 +60,8 @@
 
 ```
 eve.db                        89,858,048 B  7b5b356f74b007ba38ad1c0f7a20d31bc2cc96bd8cb40039f570877d98a84add
-pyfa-serenity-2.71.0-win.zip 126,104,619 B  fb893a68f38f13fb55cc3361f2c02849d862c3a217c691b777673004b3e4c0c0
-pyfa.exe（包内）              17,502,880 B   f9eaf619cf94a68533ac28e3d68943ce2fe25cd90b92056d72210bd633ae7c40
+pyfa-serenity-2.71.0-win.zip 126,110,281 B  89e24c62c8ad7127c07e461d8a533521cdeab071e4aaac9d05e7bb3b39cd7012
+pyfa.exe（包内）              17,506,052 B   4c219c1cbb078d4b0284876ca22987d5ca10f949aacada84ba0d9ec1488ce4f5
 ```
 
 ## 目录
