@@ -46,10 +46,12 @@
 
 ## 下载 / 安装（Windows）
 
+**2026-12-26 舰船图标更新**：补齐 ★弥米尔级等 24 艘晨曦舰船的 32 和 64 像素图标，舰船列表和已有配船可离线显示。本次仅新增 48 张图片，程序和数据库与上一修复包相同。请完整解压新版 ZIP，不要只替换数据库。
+
 **2026-12-26 Windows 修复**：[2690ccb](https://github.com/0kestrel/pyfa-serenity/commit/2690ccbbab4efb6c0417e3089b240679126772d2) 补齐 6 艘国服 ★ 舰船的 17 项效果，修正 ★Tiamat 能量中和器与掠能器的吸取量、最佳射程和失准范围。旧版用户请重新下载下方 ZIP，完整解压到新目录后启动新版 `pyfa.exe`。只替换 `eve.db` 无法获得本次修复。
 
 1. 打开 [Releases · v2.71.0-serenity](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity)
-2. 下载 `pyfa-serenity-2.71.0-win.zip`（126,110,281 B）
+2. 下载 `pyfa-serenity-2.71.0-win.zip`（126,362,030 B）
 3. 解压整个 `pyfa-serenity-2.71.0-win` 文件夹（**不要**放进 `C:\Program Files`，pyfa 要在同目录写配置）
 4. 双击 `pyfa.exe` —— 首次启动会解压图标缓存，慢 20–40 秒属正常
 5. 界面中文，数据版本在 About / 关于 → EVE Data Version 显示 `3866423`
@@ -60,7 +62,7 @@
 
 ```
 eve.db                        89,858,048 B  7b5b356f74b007ba38ad1c0f7a20d31bc2cc96bd8cb40039f570877d98a84add
-pyfa-serenity-2.71.0-win.zip 126,110,281 B  89e24c62c8ad7127c07e461d8a533521cdeab071e4aaac9d05e7bb3b39cd7012
+pyfa-serenity-2.71.0-win.zip 126,362,030 B  a22165e46ec3ecd0cfc85e78df86dd5c2272b74802e08b22b6595c1e93221f63
 pyfa.exe（包内）              17,506,052 B   4c219c1cbb078d4b0284876ca22987d5ca10f949aacada84ba0d9ec1488ce4f5
 ```
 
