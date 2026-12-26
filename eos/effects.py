@@ -45279,3 +45279,360 @@ class Effect13096(BaseEffect):
     @staticmethod
     def handler(fit, module, context, projectionRange, **kwargs):
         applyReactiveHardener(fit, module, 'shield', **kwargs)
+
+
+# =============================================================================
+# ★ 星标限定船（Serenity 专属）的船体加成 effect
+#
+# 这 6 艘 ★ 船（★Chameleon / ★Whiptail / ★Victor / ★Freki / ★Tiamat / ★Mimir）
+# 在国服数据里有自己的 effectID，但上游 pyfa v2.71.0 的 effects.py 里没有
+# 对应实现类 → eos 加载时 getattr 抛 AttributeError → 退化成 DummyEffect，
+# 加成完全不生效。
+#
+# 下面的实现依据：ESI effects.json 的 modifiers（属性 + operator）+ invtraits
+# 的加成文本。attribute 值都读自船体（和普通版 Tiamat 等共用 shipBonus* 属性名，
+# 但 ★ 船的值是独立的）。
+# =============================================================================
+
+
+class Effect12079(BaseEffect):
+    """
+    shipBonusEmAndExplosiveMissileDamageCC2
+
+    Used by:
+    Ship: ★Chameleon
+
+    加达里巡洋舰操作每升一级：45% 电磁和爆炸导弹伤害加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredChargeBoost(lambda mod: mod.charge.requiresSkill('Missile Launcher Operation'),
+                                        'emDamage', ship.getModifiedItemAttr('shipBonusCC2'),
+                                        skill='Caldari Cruiser', **kwargs)
+        fit.modules.filteredChargeBoost(lambda mod: mod.charge.requiresSkill('Missile Launcher Operation'),
+                                        'explosiveDamage', ship.getModifiedItemAttr('shipBonusCC2'),
+                                        skill='Caldari Cruiser', **kwargs)
+
+
+class Effect12099(BaseEffect):
+    """
+    interceptorNullificationDroneBandWidthRoleBonus
+
+    Used by:
+    Ship: ★Whiptail
+
+    100% 拦截失效装置无人机带宽惩罚降低（op7 = postAssign → force）
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemForce(lambda mod: mod.item.group.name == 'Interdiction Nullifier',
+                                      'droneBandwidthPercentage', ship.getModifiedItemAttr('shipBonusRole4'), **kwargs)
+
+
+class Effect12100(BaseEffect):
+    """
+    shipBonusEmpAndExplosiveMissileDamageCF2
+
+    Used by:
+    Ship: ★Whiptail
+
+    加达里护卫舰操作每升一级：12.5% 电磁和爆炸导弹伤害加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredChargeBoost(lambda mod: mod.charge.requiresSkill('Missile Launcher Operation'),
+                                        'emDamage', ship.getModifiedItemAttr('shipBonusCF2'),
+                                        skill='Caldari Frigate', **kwargs)
+        fit.modules.filteredChargeBoost(lambda mod: mod.charge.requiresSkill('Missile Launcher Operation'),
+                                        'explosiveDamage', ship.getModifiedItemAttr('shipBonusCF2'),
+                                        skill='Caldari Frigate', **kwargs)
+
+
+class Effect12130(BaseEffect):
+    """
+    eliteReconBonusArmorRes3
+
+    Used by:
+    Ship: ★Victor
+
+    侦察舰操作每升一级：5.5% 装甲抗性加成（4 种伤害各一条 resonance）
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        for attr in ('armorEmDamageResonance', 'armorExplosiveDamageResonance',
+                     'armorKineticDamageResonance', 'armorThermalDamageResonance'):
+            fit.ship.boostItemAttr(attr, ship.getModifiedItemAttr('eliteBonusReconShip3'),
+                                   skill='Recon Ships', **kwargs)
+
+
+class Effect12131(BaseEffect):
+    """
+    shipHTurretFalloffAndOptimalBonusGC
+
+    Used by:
+    Ship: ★Victor
+
+    盖伦特巡洋舰操作每升一级：10% 中型混合炮台最佳射程和失准范围加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Hybrid Turret'),
+                                      'maxRange', ship.getModifiedItemAttr('shipBonusGC'),
+                                      skill='Gallente Cruiser', **kwargs)
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Hybrid Turret'),
+                                      'falloff', ship.getModifiedItemAttr('shipBonusGC'),
+                                      skill='Gallente Cruiser', **kwargs)
+
+
+class Effect12134(BaseEffect):
+    """
+    eliteBonusGunshipProjectileRoF1
+
+    Used by:
+    Ship: ★Freki
+
+    突击护卫舰操作每升一级：5% 小型射弹炮台射速加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Small Projectile Turret'),
+                                      'speed', ship.getModifiedItemAttr('eliteBonusGunship1'),
+                                      skill='Assault Frigates', **kwargs)
+
+
+class Effect12135(BaseEffect):
+    """
+    eliteBonusGunshipProjectileTracking1
+
+    Used by:
+    Ship: ★Freki
+
+    突击护卫舰操作每升一级：10% 小型射弹炮台跟踪速度加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Small Projectile Turret'),
+                                      'trackingSpeed', ship.getModifiedItemAttr('eliteBonusGunship2'),
+                                      skill='Assault Frigates', **kwargs)
+
+
+class Effect12141(BaseEffect):
+    """
+    shipbonusPCTOptimalPC2
+
+    Used by:
+    Ship: ★Tiamat
+
+    先驱者巡洋舰操作每升一级：10% 重型熵能分解者最大射程加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Precursor Weapon'),
+                                      'maxRange', ship.getModifiedItemAttr('shipBonusPC2'),
+                                      skill='Precursor Cruiser', **kwargs)
+
+
+class Effect12142(BaseEffect):
+    """
+    shipBonusRole01StarTiamatNeut
+
+    Used by:
+    Ship: ★Tiamat
+
+    特有加成：100% 掠能器和能量中和器最佳射程和失准范围加成
+              100% 掠能器和能量中和器吸取量加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        bonus = ship.getModifiedItemAttr('shipBonusRole1')
+        for group in ('Energy Neutralizer', 'Energy Nosferatu'):
+            fit.modules.filteredItemBoost(lambda mod, g=group: mod.item.group.name == g,
+                                          'maxRange', bonus, **kwargs)
+            fit.modules.filteredItemBoost(lambda mod, g=group: mod.item.group.name == g,
+                                          'falloffEffectiveness', bonus, **kwargs)
+            fit.modules.filteredItemBoost(lambda mod, g=group: mod.item.group.name == g,
+                                          'energyNeutralizerAmount', bonus, **kwargs)
+            fit.modules.filteredItemBoost(lambda mod, g=group: mod.item.group.name == g,
+                                          'powerTransferAmount', bonus, **kwargs)
+
+
+class Effect12143(BaseEffect):
+    """
+    shipbonusPCRoFPC1
+
+    Used by:
+    Ship: ★Tiamat
+
+    先驱者巡洋舰操作每升一级：7.5% 重型熵能分解者射速加成
+    （speed = 周期时间，负值缩短周期）
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Precursor Weapon'),
+                                      'speed', ship.getModifiedItemAttr('shipBonusPC1'),
+                                      skill='Precursor Cruiser', **kwargs)
+
+
+class Effect12144(BaseEffect):
+    """
+    shipBonusRole3StarTiamatMaxDamage
+
+    Used by:
+    Ship: ★Tiamat
+
+    特有加成：50% 重型熵能分解者最大伤害系数额外加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Precursor Weapon'),
+                                      'damageMultiplierBonusMax', ship.getModifiedItemAttr('shipBonusRole3'),
+                                      **kwargs)
+
+
+class Effect13104(BaseEffect):
+    """
+    starMimirShieldArmorResonanceBonus
+
+    Used by:
+    Ship: ★Mimir
+
+    米玛塔尔巡洋舰操作每升一级：4% 护盾和装甲抗性加成（8 条 resonance）
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        bonus = ship.getModifiedItemAttr('shipBonusMC2')
+        for attr in ('shieldEmDamageResonance', 'shieldThermalDamageResonance',
+                     'shieldKineticDamageResonance', 'shieldExplosiveDamageResonance',
+                     'armorEmDamageResonance', 'armorExplosiveDamageResonance',
+                     'armorKineticDamageResonance', 'armorThermalDamageResonance'):
+            fit.ship.boostItemAttr(attr, bonus, skill='Minmatar Cruiser', **kwargs)
+
+
+class Effect13105(BaseEffect):
+    """
+    starMimirProjectileDamageBonus
+
+    Used by:
+    Ship: ★Mimir
+
+    米玛塔尔巡洋舰操作每升一级：20% 中型射弹炮台伤害加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Projectile Turret'),
+                                      'damageMultiplier', ship.getModifiedItemAttr('shipBonusMC'),
+                                      skill='Minmatar Cruiser', **kwargs)
+
+
+class Effect13106(BaseEffect):
+    """
+    starMimirProjectileRangeFalloffBonus
+
+    Used by:
+    Ship: ★Mimir
+
+    特有加成：50% 中型射弹炮台最佳射程和失准范围加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Projectile Turret'),
+                                      'maxRange', ship.getModifiedItemAttr('shipBonusATC2'), **kwargs)
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Projectile Turret'),
+                                      'falloff', ship.getModifiedItemAttr('shipBonusATC2'), **kwargs)
+
+
+class Effect13107(BaseEffect):
+    """
+    starMimirVelocityBonus
+
+    Used by:
+    Ship: ★Mimir
+
+    特有加成：25% 舰船最大速度加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.ship.boostItemAttr('maxVelocity', ship.getModifiedItemAttr('shipBonusATC1'), **kwargs)
+
+
+class Effect13108(BaseEffect):
+    """
+    starMimirProjectileTrackingBonus
+
+    Used by:
+    Ship: ★Mimir
+
+    重型突击巡洋舰操作每升一级：10% 中型射弹炮台跟踪速度加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.modules.filteredItemBoost(lambda mod: mod.item.requiresSkill('Medium Projectile Turret'),
+                                      'trackingSpeed', ship.getModifiedItemAttr('eliteBonusHeavyGunship1'),
+                                      skill='Heavy Assault Cruisers', **kwargs)
+
+
+class Effect13109(BaseEffect):
+    """
+    starMimirStasisWebResistanceBonus
+
+    Used by:
+    Ship: ★Mimir
+
+    重型突击巡洋舰操作每升一级：5% 舰船停滞缠绕抗性加成
+    """
+
+    type = 'passive'
+
+    @staticmethod
+    def handler(fit, ship, context, projectionRange, **kwargs):
+        fit.ship.boostItemAttr('stasisWebifierResistance',
+                               ship.getModifiedItemAttr('eliteBonusHeavyGunship2'),
+                               skill='Heavy Assault Cruisers', **kwargs)
