@@ -21,31 +21,12 @@ from bisect import bisect_right
 
 from logbook import Logger
 
+from .launcher import volleyToDps
 from .turret import calculateAppliedVolley
 from .projected import getProjectedParamsAtDistance, getSampleStep
 
 
 pyfalog = Logger(__name__)
-
-
-# =============================================================================
-# Utility Functions
-# =============================================================================
-
-def volleyToDps(volley, cycleTimeMs):
-    """
-    Convert volley to DPS.
-
-    Args:
-        volley: Damage per shot
-        cycleTimeMs: Cycle time in milliseconds
-
-    Returns:
-        DPS (damage per second)
-    """
-    if cycleTimeMs <= 0:
-        return 0
-    return volley / (cycleTimeMs / 1000)
 
 
 # =============================================================================

@@ -255,7 +255,7 @@ class ItemView(Display):
         # If we're no longer searching, dump the results
         if self.marketBrowser.mode != 'search':
             return
-        items = Market.getItems(itemIDs)
+        items = Market.getItems(itemIDs, eager=('group.category', 'metaGroup'))
         self.updateItemStore(items)
         self.setToggles()
         self.filterItemStore()

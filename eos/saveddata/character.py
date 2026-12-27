@@ -33,10 +33,6 @@ pyfalog = Logger(__name__)
 
 
 class Character:
-    __itemList = None
-    __itemIDMap = None
-    __itemNameMap = None
-
     def __init__(self, name, defaultLevel=None, initSkills=True):
         self.savedName = name
         self.__owner = None
@@ -73,34 +69,27 @@ class Character:
         if self.alphaCloneID:
             self.alphaClone = eos.db.getAlphaClone(self.alphaCloneID)
 
-    @classmethod
-    def getSkillList(cls):
-        if cls.__itemList is None:
-            cls.__itemList = eos.db.getItemsByCategory("Skill")
-
-        return cls.__itemList
+    @staticmethod
+    def getSkillList():
+        # 技能对象只在当前游戏数据会话内复用，避免把延迟加载的关系传给其他线程。
+        cache = eos.db.get_gamedata_session().info
+        if 'skills' not in cache:
+            cache['skills'] = eos.db.getItemsByCategory('Skill')
+        return cache['skills']
 
     @classmethod
     def getSkillIDMap(cls):
-        if cls.__itemIDMap is None:
-            map = {}
-            for skill in cls.getSkillList():
-                map[skill.ID] = skill
-
-            cls.__itemIDMap = map
-
-        return cls.__itemIDMap
+        cache = eos.db.get_gamedata_session().info
+        if 'skills_by_id' not in cache:
+            cache['skills_by_id'] = {skill.ID: skill for skill in cls.getSkillList()}
+        return cache['skills_by_id']
 
     @classmethod
     def getSkillNameMap(cls):
-        if cls.__itemNameMap is None:
-            map = {}
-            for skill in cls.getSkillList():
-                map[skill.typeName] = skill
-
-            cls.__itemNameMap = map
-
-        return cls.__itemNameMap
+        cache = eos.db.get_gamedata_session().info
+        if 'skills_by_name' not in cache:
+            cache['skills_by_name'] = {skill.typeName: skill for skill in cls.getSkillList()}
+        return cache['skills_by_name']
 
     @classmethod
     def getAll5(cls):
@@ -273,6 +262,11 @@ class Character:
     def calculateModifiedAttributes(self, fit, runTime, forceProjected=False):
         if forceProjected:
             return
+        # 同一会话内 ORM 会补全已有技能的关系。仅在首次计算时批量加载，启动不读效果。
+        cache = eos.db.get_gamedata_session().info
+        if self.skills and not cache.get('skill_effects_loaded'):
+            eos.db.getItems(self.getSkillIDMap(), eager='effects')
+            cache['skill_effects_loaded'] = True
         for skill in self.skills:
             fit.register(skill)
             skill.calculateModifiedAttributes(fit, runTime)

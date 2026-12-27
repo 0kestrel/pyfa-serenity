@@ -29,25 +29,6 @@ from service.prereqsCheck import PreCheckException, PreCheckMessage, version_blo
 from db_update import db_needs_update, update_db
 
 
-# ascii_text = '''
-# ++++++++++++++++++++++++++++++++++++++++++++++++++
-#
-#                             / _|
-#               _ __   _   _ | |
-#              | '_ \ | | | ||  _|/ _` |
-#              | |_) || |_| || | | (_| |
-#              | .__/  \__, ||_|  \__,_|
-#              | |      __/ |
-#              |_|     |___/
-#
-# You are running a alpha/beta version of pyfa.
-#
-# ++++++++++++++++++++++++++++++++++++++++++++++++++
-# '''
-#
-# print(ascii_text)
-
-
 class PassThroughOptionParser(OptionParser):
     """
     An unknown option pass-through implementation of OptionParser.
@@ -129,14 +110,8 @@ if __name__ == "__main__":
         import eos.db
         import eos.events  # todo: move this to eos initialization?
 
-        # noinspection PyUnresolvedReferences
+        # prefetch 统一负责建表、迁移与检查，避免主窗口前再次遍历整个存档库。
         import service.prefetch  # noqa: F401
-
-        # Make sure the saveddata db exists
-        if not os.path.exists(config.savePath):
-            os.mkdir(config.savePath)
-
-        eos.db.saveddata_meta.create_all(eos.db.saveddata_engine)
         from gui.app import PyfaApp
 
         # PYFA-SERENITY: 默认标题标识晨曦数据版
@@ -158,9 +133,7 @@ if __name__ == "__main__":
         # Start ESI token validation, this helps avoid token expiry
         try:
             from service.esi import Esi
-            esi = Esi.getInstance()
-            esi.startTokenValidation()
-            pyfalog.info("ESI token validation started")
+            Esi.startTokenValidation()
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as e:

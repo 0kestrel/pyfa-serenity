@@ -1,4 +1,5 @@
 import re
+from functools import cached_property
 
 import wx
 from logbook import Logger
@@ -71,41 +72,15 @@ class ShipItem(SFItem.SFBrowserItem):
         self.editWidth = 150
         self.padding = 4
 
-        self.tcFitName = wx.TextCtrl(self, wx.ID_ANY, "%s fit" % self.shipName, wx.DefaultPosition, (120, -1),
-                                     wx.TE_PROCESS_ENTER)
-        self.tcFitName.Show(False)
-
+        self.tcFitName = None
         self.newBtn = self.toolbar.AddButton(self.newBmp, "New", self.newBtnCB)
-
-        self.tcFitName.Bind(wx.EVT_TEXT_ENTER, self.createNewFit)
-        self.tcFitName.Bind(wx.EVT_KILL_FOCUS, self.editLostFocus)
-        self.tcFitName.Bind(wx.EVT_KEY_DOWN, self.editCheckEsc)
-
-        self.animTimerId = wx.NewId()
-
-        self.animTimer = wx.Timer(self, self.animTimerId)
-        self.animStep = 0
-        self.animPeriod = 10
-        self.animDuration = 100
-
         self.Bind(wx.EVT_CONTEXT_MENU, self.OnShowPopup)
-
-        self.marketInstance = Market.getInstance()
-        self.baseItem = self.marketInstance.getItem(self.shipID)
-
         self.omegaBmp = None
 
-        # =====================================================================
-        # DISABLED - it will be added as an option in PREFERENCES
-
-        self.animCount = 0
-
-        # if self.shipBrowser.GetActiveStage() != 4 and self.shipBrowser.GetLastStage() !=2:
-        #    self.Bind(wx.EVT_TIMER, self.OnTimer)
-        #    self.animTimer.Start(self.animPeriod)
-        # else:
-        #    self.animCount = 0
-        # =====================================================================
+    @cached_property
+    def baseItem(self):
+        # 普通列表只需要显示行。右键菜单或启用 Omega 标记时才需要完整物品。
+        return Market.getInstance().getItem(self.shipID)
 
     def OnShowPopup(self, event):
         pos = event.GetPosition()
@@ -114,57 +89,37 @@ class ShipItem(SFItem.SFBrowserItem):
         menu = ContextMenu.getMenu(self, self.baseItem, (self.baseItem,), *contexts)
         self.PopupMenu(menu, pos)
 
-    def OnTimer(self, event):
-        step = self.OUT_QUAD(self.animStep, 0, 10, self.animDuration)
-        self.animCount = 10 - step
-        self.animStep += self.animPeriod
-        if self.animStep > self.animDuration or self.animCount < 0:
-            self.animCount = 0
-            self.animTimer.Stop()
-        self.Refresh()
-
     def OnKeyUp(self, event):
-        if event.GetKeyCode() in (32, 13):  # space and enter
+        if event.GetKeyCode() in (wx.WXK_SPACE, wx.WXK_RETURN):
             self.selectShip(event)
         event.Skip()
-
-    @staticmethod
-    def OUT_QUAD(t, b, c, d):
-        t = float(t)
-        b = float(b)
-        c = float(c)
-        d = float(d)
-
-        t /= d
-
-        return -c * t * (t - 2) + b
 
     def GetType(self):
         return 2
 
     def selectShip(self, event):
-        if self.tcFitName.IsShown():
-            self.tcFitName.Show(False)
-            self.newBtn.SetBitmap(self.newBmp)
-            self.Refresh()
+        if self.tcFitName and self.tcFitName.IsShown():
+            self.editLostFocus(event)
+        elif self.shipFits:
+            wx.PostEvent(self.shipBrowser, Stage3Selected(shipID=self.shipID, back=True))
         else:
-            shipName, shipTrait, fittings = self.shipFittingInfo
-            if fittings > 0:
-                wx.PostEvent(self.shipBrowser, Stage3Selected(shipID=self.shipID, back=True))
-            else:
-                self.newBtnCB()
+            self.newBtnCB()
 
     def MouseLeftUp(self, event):
         self.selectShip(event)
 
     def newBtnCB(self):
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.tcFitName.Show(False)
             self.createNewFit()
         else:
+            if self.tcFitName is None:
+                self.tcFitName = wx.TextCtrl(self, size=(120, -1), style=wx.TE_PROCESS_ENTER)
+                self.tcFitName.Bind(wx.EVT_TEXT_ENTER, self.createNewFit)
+                self.tcFitName.Bind(wx.EVT_KILL_FOCUS, self.editLostFocus)
+                self.tcFitName.Bind(wx.EVT_KEY_DOWN, self.editCheckEsc)
             self.tcFitName.SetValue("%s fit" % self.shipName)
             self.tcFitName.Show()
-
             self.tcFitName.SetFocus()
             self.tcFitName.SelectAll()
 
@@ -179,7 +134,7 @@ class ShipItem(SFItem.SFBrowserItem):
 
     def editCheckEsc(self, event):
         if event.GetKeyCode() == wx.WXK_ESCAPE and event.GetModifiers() == wx.MOD_NONE:
-            self.tcFitName.Show(False)
+            self.editLostFocus(event)
         else:
             event.Skip()
 
@@ -198,17 +153,10 @@ class ShipItem(SFItem.SFBrowserItem):
         self.toolbarx = rect.width - self.toolbar.GetWidth() - self.padding
         self.toolbary = (rect.height - self.toolbar.GetHeight()) / 2
 
-        self.toolbarx += self.animCount
-
         self.shipEffx = self.padding + (rect.height - self.shipEffBk.GetWidth()) / 2
         self.shipEffy = (rect.height - self.shipEffBk.GetHeight()) / 2
-
-        self.shipEffx -= self.animCount
-
         self.shipBmpx = self.padding + (rect.height - self.shipBmp.GetWidth()) / 2
         self.shipBmpy = (rect.height - self.shipBmp.GetHeight()) / 2
-
-        self.shipBmpx -= self.animCount
 
         self.raceBmpx = self.shipEffx + self.shipEffBk.GetWidth() + self.padding
         self.raceBmpy = (rect.height - self.raceBmp.GetHeight()) / 2
@@ -290,7 +238,7 @@ class ShipItem(SFItem.SFBrowserItem):
 
         mdc.DrawText(psname, round(self.textStartx), round(self.shipNamey))
 
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.AdjustControlSizePos(self.tcFitName, self.textStartx, self.toolbarx - self.editWidth - self.padding)
 
     def AdjustControlSizePos(self, editCtl, start, end):

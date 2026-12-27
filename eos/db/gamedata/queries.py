@@ -28,40 +28,31 @@ from eos.db.gamedata.group import groups_table
 from eos.db.util import processEager, processWhere
 from eos.gamedata import AlphaClone, Attribute, AttributeInfo, Category, DynamicItem, Group, Item, MarketGroup, MetaData, MetaGroup, ImplantSet
 
-cache = {}
-configVal = getattr(eos.config, "gamedataCache", None)
+configVal = getattr(eos.config, 'gamedataCache', None)
 if configVal is True:
+    from functools import wraps
+
     def cachedQuery(amount, *keywords):
         def deco(function):
-            def checkAndReturn(*args, **kwargs):
-                useCache = kwargs.pop("useCache", True)
-                cacheKey = []
-                cacheKey.extend(args)
-                for keyword in keywords:
-                    cacheKey.append(kwargs.get(keyword))
-
-                cacheKey = tuple(cacheKey)
-                handler = cache.get(cacheKey)
-                if handler is None or not useCache:
-                    handler = cache[cacheKey] = function(*args, **kwargs)
-
-                return handler
-
-            return checkAndReturn
-
+            @wraps(function)
+            def cached(*args, **kwargs):
+                use_cache = kwargs.pop('useCache', True)
+                key = (function, args, tuple(sorted(kwargs.items())))
+                try:
+                    hash(key)
+                except TypeError:  # 列表等可变参数不能作为缓存键。
+                    return function(*args, **kwargs)
+                cache = get_gamedata_session().info.setdefault('query_cache', {})
+                if not use_cache or key not in cache:
+                    cache[key] = function(*args, **kwargs)
+                return cache[key]
+            return cached
         return deco
-
 elif callable(configVal):
-    cachedQuery = eos.config.gamedataCache
+    cachedQuery = configVal
 else:
     def cachedQuery(amount, *keywords):
-        def deco(function):
-            def checkAndReturn(*args, **kwargs):
-                return function(*args, **kwargs)
-
-            return checkAndReturn
-
-        return deco
+        return lambda function: function
 
 
 def sqlizeNormalString(line):
@@ -73,40 +64,40 @@ def sqlizeNormalString(line):
 
 
 itemNameMap = {}
+groupNameMap = {}
+categoryNameMap = {}
+metaGroupNameMap = {}
+
+
+def _lookup(model, key, eager, name_column, name_map):
+    """名称只映射到 ID，ORM 实例由当前线程的会话管理。"""
+    if not isinstance(key, (int, str)):
+        raise TypeError("Need integer or string as argument")
+    session = get_gamedata_session()
+    identity = key if isinstance(key, int) else name_map.get(key)
+    if identity is not None and eager is None:
+        return session.get(model, identity)
+    query = session.query(model).options(*processEager(model, eager))
+    if identity is not None:
+        return query.filter(model.ID == identity).first()
+    row = query.filter(name_column == key).first()
+    if row is not None:
+        name_map[key] = row.ID
+    return row
 
 
 @cachedQuery(1, "lookfor")
 def getItem(lookfor, eager=None):
-    if isinstance(lookfor, int):
-        if eager is None:
-            item = get_gamedata_session().get(Item, lookfor)
-        else:
-            item = get_gamedata_session().query(Item).options(*processEager(Item, eager)).filter(Item.ID == lookfor).first()
-    elif isinstance(lookfor, str):
-        if lookfor in itemNameMap:
-            id = itemNameMap[lookfor]
-            if eager is None:
-                item = get_gamedata_session().get(Item, id)
-            else:
-                item = get_gamedata_session().query(Item).options(*processEager(Item, eager)).filter(Item.ID == id).first()
-        else:
-            # Item names are unique, so we can use first() instead of one()
-            item = get_gamedata_session().query(Item).options(*processEager(Item, eager)).filter(Item.typeName == lookfor).first()
-            if item is not None:
-                itemNameMap[lookfor] = item.ID
-    else:
-        raise TypeError("Need integer or string as argument")
-    return item
+    return _lookup(Item, lookfor, eager, Item.typeName, itemNameMap)
 
-@cachedQuery(1, "itemIDs")
-def getItems(itemIDs, eager=None):
-    if not isinstance(itemIDs, (tuple, list, set)) or not all(isinstance(t, int) for t in itemIDs):
-        raise TypeError("Need iterable of integers as argument")
-    if eager is None:
-        items = get_gamedata_session().query(Item).filter(Item.ID.in_(itemIDs)).all()
-    else:
-        items = get_gamedata_session().query(Item).options(*processEager(Item, eager)).filter(Item.ID.in_(itemIDs)).all()
-    return items
+
+def getItemIDsByTypeName(names):
+    """批量匹配英文原名，重名时仍选编号最小的记录。"""
+    rows = get_gamedata_session().query(Item.typeName, Item.ID).filter(Item.typeName.in_(tuple(names)))
+    result = {}
+    for name, item_id in rows.order_by(Item.ID):
+        result.setdefault(name, item_id)
+    return result
 
 
 def getMutaplasmid(lookfor, eager=None):
@@ -139,33 +130,21 @@ def getItemWithBaseItemAttribute(lookfor, baseItemID, eager=None):
     return item
 
 
-@cachedQuery(1, "lookfor")
 def getItems(lookfor, eager=None):
-    """
-    Gets a list of items. Does a bit of cache hackery to get working properly -- cache
-    is usually based on function calls with the parameters, needed to extract data directly.
-    Works well enough. Not currently used, but it's here for possible future inclusion
-    """
-
-    toGet = []
-    results = []
-
-    for id in lookfor:
-        if (id, None) in cache:
-            results.append(cache.get((id, None)))
-        else:
-            toGet.append(id)
-
-    if len(toGet) > 0:
-        # Get items that aren't currently cached, and store them in the cache
-        items = get_gamedata_session().query(Item).filter(Item.ID.in_(toGet)).all()
-        for item in items:
-            cache[(item.ID, None)] = item
-        results += items
-
-    # sort the results based on the original indexing
-    results.sort(key=lambda x: lookfor.index(x.ID))
-    return results
+    """按输入顺序批量取物品，忽略不存在的编号，不跨线程持有 ORM 对象。"""
+    ids = tuple(lookfor)
+    if not ids:
+        return []
+    session = get_gamedata_session()
+    options = processEager(Item, eager)
+    by_id = {}
+    # 为批量导入保留 SQLite 参数上限的余量。
+    unique = list(dict.fromkeys(ids))
+    for offset in range(0, len(unique), 900):
+        batch = unique[offset:offset + 900]
+        rows = session.query(Item).options(*options).filter(Item.ID.in_(batch))
+        by_id.update((item.ID, item) for item in rows)
+    return [by_id[i] for i in ids if i in by_id]
 
 
 @cachedQuery(1, "lookfor")
@@ -186,91 +165,19 @@ def getAlphaCloneList(eager=None):
     return clones
 
 
-groupNameMap = {}
-
-
 @cachedQuery(1, "lookfor")
 def getGroup(lookfor, eager=None):
-    if isinstance(lookfor, int):
-        if eager is None:
-            group = get_gamedata_session().get(Group, lookfor)
-        else:
-            group = get_gamedata_session().query(Group).options(*processEager(Group, eager)).filter(Group.ID == lookfor).first()
-    elif isinstance(lookfor, str):
-        if lookfor in groupNameMap:
-            id = groupNameMap[lookfor]
-            if eager is None:
-                group = get_gamedata_session().get(Group, id)
-            else:
-                group = get_gamedata_session().query(Group).options(*processEager(Group, eager)).filter(Group.ID == id).first()
-        else:
-            # Group names are unique, so we can use first() instead of one()
-            group = get_gamedata_session().query(Group).options(*processEager(Group, eager)).filter(Group.name == lookfor).first()
-            if group is not None:
-                groupNameMap[lookfor] = group.ID
-    else:
-        raise TypeError("Need integer or string as argument")
-    return group
-
-
-categoryNameMap = {}
+    return _lookup(Group, lookfor, eager, Group.name, groupNameMap)
 
 
 @cachedQuery(1, "lookfor")
 def getCategory(lookfor, eager=None):
-    if isinstance(lookfor, int):
-        if eager is None:
-            category = get_gamedata_session().get(Category, lookfor)
-        else:
-            category = get_gamedata_session().query(Category).options(*processEager(Category, eager)).filter(
-                    Category.ID == lookfor).first()
-    elif isinstance(lookfor, str):
-        if lookfor in categoryNameMap:
-            id = categoryNameMap[lookfor]
-            if eager is None:
-                category = get_gamedata_session().get(Category, id)
-            else:
-                category = get_gamedata_session().query(Category).options(*processEager(Category, eager)).filter(
-                        Category.ID == id).first()
-        else:
-            # Category names are unique, so we can use first() instead of one()
-            category = get_gamedata_session().query(Category).options(*processEager(Category, eager)).filter(
-                    Category.name == lookfor).first()
-            if category is not None:
-                categoryNameMap[lookfor] = category.ID
-    else:
-        raise TypeError("Need integer or string as argument")
-    return category
-
-
-metaGroupNameMap = {}
+    return _lookup(Category, lookfor, eager, Category.name, categoryNameMap)
 
 
 @cachedQuery(1, "lookfor")
 def getMetaGroup(lookfor, eager=None):
-    if isinstance(lookfor, int):
-        if eager is None:
-            metaGroup = get_gamedata_session().get(MetaGroup, lookfor)
-        else:
-            metaGroup = get_gamedata_session().query(MetaGroup).options(*processEager(MetaGroup, eager)).filter(
-                    MetaGroup.ID == lookfor).first()
-    elif isinstance(lookfor, str):
-        if lookfor in metaGroupNameMap:
-            id = metaGroupNameMap[lookfor]
-            if eager is None:
-                metaGroup = get_gamedata_session().get(MetaGroup, id)
-            else:
-                metaGroup = get_gamedata_session().query(MetaGroup).options(*processEager(MetaGroup, eager)).filter(
-                        MetaGroup.ID == id).first()
-        else:
-            # MetaGroup names are unique, so we can use first() instead of one()
-            metaGroup = get_gamedata_session().query(MetaGroup).options(*processEager(MetaGroup, eager)).filter(
-                    MetaGroup.metaGroupName == lookfor).first()
-            if metaGroup is not None:
-                metaGroupNameMap[lookfor] = metaGroup.ID
-    else:
-        raise TypeError("Need integer or string as argument")
-    return metaGroup
+    return _lookup(MetaGroup, lookfor, eager, MetaGroup.metaGroupName, metaGroupNameMap)
 
 
 def getMetaGroups():
@@ -290,13 +197,33 @@ def getMarketGroup(lookfor, eager=None):
     return marketGroup
 
 
+def getMarketGroupsByID(ids):
+    return get_gamedata_session().query(MarketGroup).filter(MarketGroup.ID.in_(ids)).all()
+
+
+def getMarketGroupContents():
+    """只取有物品、有子节点的分类 ID，避免每次展开都加载整组物品。"""
+    session = get_gamedata_session()
+    parents = session.query(MarketGroup.parentGroupID).filter(MarketGroup.parentGroupID.isnot(None)).distinct()
+    populated = session.query(Item.marketGroupID).filter(Item.marketGroupID.isnot(None)).distinct()
+    return {i for i, in parents}, {i for i, in populated}
+
+
 def getMarketTreeNodeIds(rootNodeIds):
-    allIds = set()
-    addedIds = set(rootNodeIds)
-    while addedIds:
-        allIds.update(addedIds)
-        addedIds = {mg.ID for mg in get_gamedata_session().query(MarketGroup).filter(MarketGroup.parentGroupID.in_(addedIds))}
-    return allIds
+    # 只读两列，避免按树深度反复查询并创建上千个 ORM 对象。
+    pending = list(rootNodeIds)
+    if not pending:
+        return set()
+    children = {}
+    for node, parent in get_gamedata_session().query(MarketGroup.ID, MarketGroup.parentGroupID):
+        children.setdefault(parent, []).append(node)
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(children.get(node, ()))
+    return seen
 
 
 @cachedQuery(2, "where", "filter")
@@ -313,84 +240,48 @@ def getItemsByCategory(filter, where=None, eager=None):
             filter).all()
 
 
-@cachedQuery(3, "where", "nameLike", "join")
+def _search(query, tokens, where, join, regex=False):
+    if join is not None:
+        for target in join if hasattr(join, '__iter__') else (join,):
+            query = query.join(target)
+    # 每个词均可匹配界面语言或英文原名，多个词之间取交集。
+    for token in tokens:
+        if regex:
+            match = or_(Item.name.op('regexp')(token), Item.typeName.op('regexp')(token))
+        else:
+            pattern = '%' + sqlizeNormalString(token) + '%'
+            match = or_(Item.name.like(pattern, escape='\\'), Item.typeName.like(pattern, escape='\\'))
+        query = query.filter(match)
+    if where is not None:
+        query = query.filter(where)
+    return query.limit(100).all()
+
+
+@cachedQuery(3, 'where', 'nameLike', 'join')
 def searchItems(nameLike, where=None, join=None, eager=None):
     if not isinstance(nameLike, str):
-        raise TypeError("Need string as argument")
-
-    if join is None:
-        join = tuple()
-
-    if not hasattr(join, "__iter__"):
-        join = (join,)
-
-    items = get_gamedata_session().query(Item).options(*processEager(Item, eager))
-    for joinTarget in join:
-        items = items.join(joinTarget)
-    for token in nameLike.split(' '):
-        token_safe = "%{0}%".format(sqlizeNormalString(token))
-        # PYFA-SERENITY: Item.name 在 zh locale 下 synonym 到 typeName_zh，
-        # OR 上英文列 typeName 使中英文关键词都能命中
-        nameMatch = or_(
-            Item.name.like(token_safe, escape="\\"),
-            items_table.c.typeName.like(token_safe, escape="\\"),
-        )
-        if where is not None:
-            items = items.filter(and_(nameMatch, where))
-        else:
-            items = items.filter(nameMatch)
-    items = items.limit(100).all()
-    return items
+        raise TypeError('Need string as argument')
+    query = get_gamedata_session().query(Item).options(*processEager(Item, eager))
+    return _search(query, nameLike.split(' '), where, join)
 
 
-@cachedQuery(3, "tokens", "where", "join")
+@cachedQuery(3, 'tokens', 'where', 'join')
 def searchItemsRegex(tokens, where=None, join=None, eager=None):
     if not isinstance(tokens, (tuple, list)) or not all(isinstance(t, str) for t in tokens):
-        raise TypeError("Need tuple or list of strings as argument")
-
-    if join is None:
-        join = tuple()
-
-    if not hasattr(join, "__iter__"):
-        join = (join,)
-
-    items = get_gamedata_session().query(Item).options(*processEager(Item, eager))
-    for joinTarget in join:
-        items = items.join(joinTarget)
-    for token in tokens:
-        # PYFA-SERENITY: 同上，中文名 + 英文名双正则 OR
-        tokenMatch = or_(
-            Item.name.op('regexp')(token),
-            items_table.c.typeName.op('regexp')(token),
-        )
-        if where is not None:
-            items = items.filter(and_(tokenMatch, where))
-        else:
-            items = items.filter(tokenMatch)
-    items = items.limit(100).all()
-    return items
+        raise TypeError('Need tuple or list of strings as argument')
+    query = get_gamedata_session().query(Item).options(*processEager(Item, eager))
+    return _search(query, tokens, where, join, regex=True)
 
 
-@cachedQuery(3, "where", "nameLike", "join")
+def searchItemSummaries(tokens, where):
+    """后台仅判断发布状态，完整物品由显示结果的线程一次性读取。"""
+    query = get_gamedata_session().query(Item.typeID, Item.typeName, Item.published)
+    return _search(query, tokens, where, (Item.group, Group.category), regex=True)
+
+
 def searchSkills(nameLike, where=None, eager=None):
-    if not isinstance(nameLike, str):
-        raise TypeError("Need string as argument")
-
-    items = get_gamedata_session().query(Item).options(*processEager(Item, eager)).join(Item.group).join(Group.category)
-    for token in nameLike.split(' '):
-        token_safe = "%{0}%".format(sqlizeNormalString(token))
-        # PYFA-SERENITY: Item.name 在 zh locale 下 synonym 到 typeName_zh，
-        # OR 上英文列 typeName 使中英文关键词都能命中（与 searchItems 同一口径）
-        skillMatch = or_(
-            Item.name.like(token_safe, escape="\\"),
-            items_table.c.typeName.like(token_safe, escape="\\"),
-        )
-        if where is not None:
-            items = items.filter(and_(skillMatch, Category.ID == 16, where))
-        else:
-            items = items.filter(and_(skillMatch, Category.ID == 16))
-    items = items.limit(100).all()
-    return items
+    skills = Category.ID == 16
+    return searchItems(nameLike, skills if where is None else and_(skills, where), (Item.group, Group.category), eager)
 
 
 @cachedQuery(2, "where", "itemids")
@@ -402,14 +293,14 @@ def getVariations(itemids, groupIDs=None, where=None, eager=None):
     if len(itemids) == 0:
         return []
 
-    itemfilter = or_(*(items_table.c.variationParentTypeID == itemid for itemid in itemids))
+    itemfilter = items_table.c.variationParentTypeID.in_(itemids)
     filter = processWhere(itemfilter, where)
     vars = get_gamedata_session().query(Item).options(*processEager(Item, eager)).filter(filter).all()
 
     if vars:
         return vars
     elif groupIDs:
-        itemfilter = or_(*(groups_table.c.groupID == groupID for groupID in groupIDs))
+        itemfilter = groups_table.c.groupID.in_(groupIDs)
         filter = processWhere(itemfilter, where)
         joinon = items_table.c.groupID == groups_table.c.groupID
         vars = get_gamedata_session().query(Item).options(*processEager(Item, eager)).join(groups_table, joinon).filter(

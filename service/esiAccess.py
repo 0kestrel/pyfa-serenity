@@ -10,15 +10,12 @@ import base64
 import secrets
 import hashlib
 import json
-from jose import jwt
-from jose.exceptions import ExpiredSignatureError, JWTError, JWTClaimsError
 import os
 import datetime
 from service.const import EsiSsoMode, EsiEndpoints
 from service.settings import EsiSettings, NetworkSettings
 
 from datetime import timedelta
-from requests_cache import CachedSession
 
 from requests import Session
 from urllib.parse import urlencode
@@ -80,7 +77,10 @@ class APIException(Exception):
 
 class EsiAccess:
     server_meta = {}
+
     def __init__(self):
+        from requests_cache import CachedSession
+
         self.settings = EsiSettings.getInstance()
         self.default_server_name = self.settings.get('server')
         self.default_server_base = config.supported_servers[self.default_server_name]
@@ -265,6 +265,9 @@ class EsiAccess:
             dict: The contents of the validated JWT token if there are no
                   validation errors
         """
+
+        from jose import jwt
+        from jose.exceptions import ExpiredSignatureError, JWTError, JWTClaimsError
 
         try:
             jwk_sets = self.jwks["keys"]

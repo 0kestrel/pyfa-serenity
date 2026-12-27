@@ -109,20 +109,14 @@ class Fit:
     @staticmethod
     def getAllFitsLite():
         fits = eos.db.getFitListLite()
-        shipMap = {f.shipID: None for f in fits}
-        for shipID in shipMap:
-            ship = eos.db.getItem(shipID)
-            if ship is not None:
-                shipMap[shipID] = (ship.name, ship.getShortName())
-        fitsToPurge = set()
+        ships = eos.db.getItems({fit.shipID for fit in fits})
+        names = {ship.ID: (ship.name, ship.getShortName()) for ship in ships}
+        valid = []
         for fit in fits:
-            try:
-                fit.shipName, fit.shipNameShort = shipMap[fit.shipID]
-            except (KeyError, TypeError):
-                fitsToPurge.add(fit)
-        for fit in fitsToPurge:
-            fits.remove(fit)
-        return fits
+            if fit.shipID in names:
+                fit.shipName, fit.shipNameShort = names[fit.shipID]
+                valid.append(fit)
+        return valid
 
     @staticmethod
     def getFitsWithShip(shipID):
@@ -145,14 +139,9 @@ class Fit:
         """ Fetches recently modified fits, used with shipBrowser """
         pyfalog.debug("Fetching recent fits")
         fits = eos.db.getRecentFits()
-        returnInfo = []
-
-        for fit in fits:
-            item = eos.db.getItem(fit[1])
-            returnInfo.append((fit[0], fit[2], fit[3] or fit[4] or datetime.datetime.fromtimestamp(fit[5]), item, fit[6]))
-            #                  ID      name    timestamps                                                   item  notes
-
-        return returnInfo
+        ships = {ship.ID: ship for ship in eos.db.getItems({row[1] for row in fits}, eager='traits')}
+        return [(fit_id, name, modified or created or datetime.datetime.fromtimestamp(timestamp), ships[ship_id], notes)
+                for fit_id, ship_id, name, modified, created, timestamp, notes in fits if ship_id in ships]
 
     @staticmethod
     def getFitsWithModules(typeIDs):

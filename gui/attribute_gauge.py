@@ -5,25 +5,14 @@ import wx
 from gui.utils import anim_effects
 
 
-# todo: clean class up. Took from pyfa gauge, has a bunch of extra shit we don't need
+class GaugeBase(wx.Window):
+    """Shared range, tooltip and timer logic. Subclasses choose how to paint and handle negative values."""
+    allowNegative = False
 
-
-class AttributeGauge(wx.Window):
-    def __init__(
-        self, parent, max_range=100, animate=True, leading_edge=True,
-        edge_on_neutral=True, guide_lines=False, size=(-1, 30), *args, **kwargs
-    ):
+    def __init__(self, parent, max_range, animate, size, *args, **kwargs):
         super().__init__(parent, size=size, *args, **kwargs)
-
         self._size = size
-
-        self.guide_lines = guide_lines
-
         self._border_color = wx.BLACK
-
-        self.leading_edge = leading_edge
-        self.edge_on_neutral = edge_on_neutral
-
         self._border_padding = 0
         self._max_range = max_range
         self._value = 0
@@ -40,9 +29,6 @@ class AttributeGauge(wx.Window):
         self._anim_value = 0
         self._anim_direction = 0
         self.anim_effect = anim_effects.OUT_QUAD
-
-        self.goodColor = wx.Colour(96, 191, 0)
-        self.badColor = wx.Colour(255, 64, 0)
 
         self.gradient_effect = -35
 
@@ -103,67 +89,56 @@ class AttributeGauge(wx.Window):
         if self._max_range == range:
             return
 
-        # we cannot have a range of zero (laws of physics, etc), so we set it
-        if range <= 0:
-            self._max_range = 0.01
-        else:
-            self._max_range = range
-
-        if reinit is False:
-            self._old_percentage = self._percentage
-            self._percentage = (self._value / self._max_range) * 100
-        else:
-            self._old_percentage = self._percentage
-            self._percentage = 0
-            self._value = 0
-
-        if animate:
-            self.Animate()
-
-        self._tooltip.SetTip("%.2f/%.2f" % (self._value, self._max_range if self._max_range > 0.01 else 0))
+        self._max_range = range if range > 0 else 0.01
+        self._update(0 if reinit else self._value, animate, reinit)
 
     def GetValue(self):
         return self._value
 
     def SetValue(self, value, animate=True):
-        """ Sets the current position of the gauge. """
-        if self._value == value:
-            return
-
-        self._old_percentage = self._percentage
-        self._value = value
-
-        self._percentage = (self._value / self._max_range) * 100
-
-        if animate:
-            self.Animate()
-
-        self._tooltip.SetTip("%.2f/%.2f" % (self._value, self._max_range))
+        if self._value != value:
+            self._update(value, animate, False, showMinimum=True)
 
     def SetValueRange(self, value, range, reinit=False):
-        """ Set both value and range of the gauge. """
-        range_ = float(range)
+        maximum = float(range)
+        self._max_range = maximum if maximum > 0 else 0.01
+        self._update(float(value), True, reinit)
 
-        if range_ <= 0:
-            self._max_range = 0.01
+    def _update(self, value, animate, reinit, showMinimum=False):
+        self._old_percentage = self._percentage
+        self._value = value if self.allowNegative else max(0, value)
+        self._percentage = 0 if reinit else (self._value / self._max_range) * 100
+        if animate:
+            self.Animate()
+        maximum = self._max_range if showMinimum or self._max_range > 0.01 else 0
+        self._tooltip.SetTip('%.2f/%.2f' % (self._value, maximum))
+
+    def OnTimer(self, event):
+        if event.GetId() != self._timer_id:
+            return
+        delta = self._percentage - self._old_percentage
+        self._anim_direction = 1 if delta > 0 else -1
+        step = self.anim_effect(self._anim_step, 0, abs(delta), self._anim_duration)
+        self._anim_step += self._period
+        if step >= abs(delta) or self._anim_step > self._anim_duration:
+            self._anim_value = self._percentage
+            self._timer.Stop()
         else:
-            self._max_range = range_
+            self._anim_value = self._old_percentage + self._anim_direction * step
+        self.Refresh()
 
-        value = float(value)
 
-        self._value = value
+class AttributeGauge(GaugeBase):
+    allowNegative = True
 
-        if reinit is False:
-            self._old_percentage = self._percentage
-            self._percentage = (self._value / self._max_range) * 100
-
-        else:
-            self._old_percentage = self._percentage
-            self._percentage = 0
-
-        self.Animate()
-        self._tooltip.SetTip("%.2f/%.2f" %
-                             (self._value, self._max_range if float(self._max_range) > 0.01 else 0))
+    def __init__(self, parent, max_range=100, animate=True, leading_edge=True,
+                 edge_on_neutral=True, guide_lines=False, size=(-1, 30), *args, **kwargs):
+        super().__init__(parent, max_range, animate, size, *args, **kwargs)
+        self.guide_lines = guide_lines
+        self.leading_edge = leading_edge
+        self.edge_on_neutral = edge_on_neutral
+        self.goodColor = wx.Colour(96, 191, 0)
+        self.badColor = wx.Colour(255, 64, 0)
 
     def OnPaint(self, event):
         dc = wx.AutoBufferedPaintDC(self)
@@ -235,42 +210,3 @@ class AttributeGauge(wx.Window):
                 dc.DrawRectangle(round(min(padding + w, rect.width)), 1, 1, round(rect.height))
             else:
                 dc.DrawRectangle(round(max(padding - 1, 1)), 1, 1, round(rect.height))
-
-    def OnTimer(self, event):
-        old_value = self._old_percentage
-        value = self._percentage
-        start = 0
-
-        # -1 = left direction, 1 = right direction
-        direction = 1 if old_value < value else -1
-
-        end = direction * (value - old_value)
-
-        self._anim_direction = direction
-        step = self.anim_effect(self._anim_step, start, end, self._anim_duration)
-
-        self._anim_step += self._period
-
-        if self._timer_id == event.GetId():
-            stop_timer = False
-
-            if self._anim_step > self._anim_duration:
-                stop_timer = True
-
-            # add new value to the animation if we haven't reached our goal
-            # otherwise, stop animation
-            if direction == 1:
-                if old_value + step < value:
-                    self._anim_value = old_value + step
-                else:
-                    stop_timer = True
-            else:
-                if old_value - step > value:
-                    self._anim_value = old_value - step
-                else:
-                    stop_timer = True
-
-            if stop_timer:
-                self._timer.Stop()
-
-            self.Refresh()

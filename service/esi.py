@@ -230,9 +230,11 @@ class Esi(EsiAccess):
 
         self.handleLogin(message['code'])
 
-    def startTokenValidation(self):
+    @classmethod
+    def startTokenValidation(cls):
+        # 先查本地角色。没有待刷新的授权时，不初始化联网客户端或请求登录元数据。
         expiredChars = []
-        for char in self.getSsoCharacters():
+        for char in eos.db.getSsoCharacters(config.getClientSecret()):
             if char.is_token_expired():
                 expiredChars.append(char)
             else:
@@ -241,6 +243,8 @@ class Esi(EsiAccess):
         if not expiredChars:
             return
 
+        # 有过期角色时仍由主线程先创建实例，避免与登录窗口并发初始化。
+        cls.getInstance()
         pyfalog.debug("Starting ESI token validation thread")
         tokenValidationThread = EsiTokenValidationThread(expiredChars)
         tokenValidationThread.daemon = True

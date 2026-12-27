@@ -13,27 +13,9 @@ class PyfaApp(wx.App):
         Do application initialization work, e.g. define application globals.
         """
 
-        # Name for my application.
         self.appName = "pyfa"
-
-        #------------
-
-        # # Simplified init method.
-        # self.DoConfig()
-        # self.Init() # InspectionMixin
-        # # work around for Python stealing "_".
-        # sys.displayhook = _displayHook
-        #
-        # #------------
-
-
-        # Return locale folder.
-        localeDir = os.path.join(config.pyfaPath, "locale")
-
-        # Set language stuff and update to last used language.
         self.locale = None
-        wx.Locale.AddCatalogLookupPathPrefix(localeDir)
-        # Set language stuff and update to last used language.
+        wx.Locale.AddCatalogLookupPathPrefix(os.path.join(config.pyfaPath, "locale"))
         self.UpdateLanguage(config.language)
 
         return True

@@ -31,7 +31,7 @@ class ShipBrowser(wx.Panel):
         self.mainFrame = gui.mainFrame.MainFrame.getInstance()
 
         self.categoryList = []
-        self.categoryFitCache = {}
+        self._shipRequest = 0
 
         self._stage1Data = -1
         self._stage2Data = -1
@@ -161,22 +161,18 @@ class ShipBrowser(wx.Panel):
         self.lpane.RemoveAllChildren()
 
         pyfalog.debug("Populate ship category list.")
-        if len(self.categoryList) == 0:
-            # set cache of category list
-            self.categoryList = list(sMkt.getShipRoot())
-            self.categoryList.sort(key=lambda _ship: _ship.displayName)
+        if not self.categoryList:
+            self.categoryList = sorted(sMkt.getShipRoot(), key=lambda group: group.displayName)
 
-            counts = sFit.countAllFitsGroupedByShip()
-
-            # set map & cache of fittings per category
-            for cat in self.categoryList:
-                itemIDs = [x.ID for x in sMkt.getItemsByGroup(cat)]
-                self.categoryFitCache[cat.ID] = sum([count for shipID, count in counts if shipID in itemIDs]) > 0
-        for ship in self.categoryList:
-            if self.filterShipsWithNoFits and not self.categoryFitCache[ship.ID]:
+        # 仅在隐藏空分类时查询已有配船的船型，不再为初始化界面加载所有舰船。
+        if self.filterShipsWithNoFits:
+            ship_ids = [ship_id for ship_id, count in sFit.countAllFitsGroupedByShip() if count]
+            fitted_groups = {sMkt.getGroupByItem(ship).ID for ship in sMkt.getItems(ship_ids, eager=('group',))
+                             if sMkt.getPublicityByItem(ship)}
+        for group in self.categoryList:
+            if self.filterShipsWithNoFits and group.ID not in fitted_groups:
                 continue
-            else:
-                self.lpane.AddWidget(CategoryItem(self.lpane, ship.ID, (ship.displayName, 0)))
+            self.lpane.AddWidget(CategoryItem(self.lpane, group.ID, (group.displayName, 0)))
 
         self.navpanel.ShowSwitchEmptyGroupsButton(True)
 
@@ -197,59 +193,25 @@ class ShipBrowser(wx.Panel):
     def raceNameKey(self, ship):
         return self.RACE_ORDER.index(ship.race), ship.name
 
-    def stage2Callback(self, data):
-        if self.GetActiveStage() != 2:
+    def stage2Callback(self, data, request):
+        category_id, rows = data
+        if not self or self.GetActiveStage() != 2 or category_id != self._stage2Data or request != self._shipRequest:
             return
         self.navpanel.ToggleRecentShips(False, False)
-
-        categoryID = self._stage2Data
-        ships = list(data[1])
-        sFit = Fit.getInstance()
-
-        ships.sort(key=self.raceNameKey)
-        racesList = []
-        subRacesFilter = {}
-        t_fits = 0  # total number of fits in this category
-
+        ships = sorted(rows, key=self.raceNameKey)
+        races = list(dict.fromkeys(ship.race for ship in ships if ship.race))
+        selected = {race for race in races if self.racesFilter.get(race)}
+        counts = dict(Fit.getInstance().countAllFitsGroupedByShip())
         for ship in ships:
-            if ship.race:
-                if ship.race not in racesList:
-                    racesList.append(ship.race)
+            fits = counts.get(ship.ID, 0)
+            if self.filterShipsWithNoFits and not fits:
+                continue
+            if selected and ship.race and ship.race not in selected:
+                continue
+            info = (ship.name, ship.trait, fits)
+            self.lpane.AddWidget(ShipItem(self.lpane, ship.ID, info, ship.race, ship.graphicID))
 
-        for race, state in self.racesFilter.items():
-            if race in racesList:
-                subRacesFilter[race] = self.racesFilter[race]
-
-        override = True
-        for race, state in subRacesFilter.items():
-            if state:
-                override = False
-                break
-
-        for ship in ships:
-            fits = sFit.countFitsWithShip(ship.ID)
-            t_fits += fits
-            filter_ = subRacesFilter[ship.race] if ship.race else True
-            if override:
-                filter_ = True
-
-            shipTrait = ship.traits.display if (ship.traits is not None) else ""  # empty string if no traits
-
-            if self.filterShipsWithNoFits:
-                if fits > 0:
-                    if filter_:
-                        self.lpane.AddWidget(ShipItem(self.lpane, ship.ID, (ship.name, shipTrait, fits), ship.race, ship.graphicID))
-            else:
-                if filter_:
-                    self.lpane.AddWidget(ShipItem(self.lpane, ship.ID, (ship.name, shipTrait, fits), ship.race, ship.graphicID))
-
-        self.raceselect.RebuildRaces(racesList)
-
-        # refresh category cache
-        if t_fits == 0:
-            self.categoryFitCache[categoryID] = False
-        else:
-            self.categoryFitCache[categoryID] = True
+        self.raceselect.RebuildRaces(races)
 
         self.lpane.ShowLoading(False)
 
@@ -260,23 +222,16 @@ class ShipBrowser(wx.Panel):
             self.Layout()
 
     def stage2(self, event):
-        # back = event.back
-        # if not back:
-        #    self.browseHist.append( (1,0) )
-
         self._lastStage = self._activeStage
         self._activeStage = 2
-        categoryID = event.categoryID
-        self.lastdata = categoryID
-
+        self.lastdata = self._stage2Data = event.categoryID
         self.lpane.ShowLoading()
-
         self.lpane.RemoveAllChildren()
 
-        sMkt = Market.getInstance()
-        sMkt.getShipListDelayed(categoryID, self.stage2Callback)
-
-        self._stage2Data = categoryID
+        # 同一分类也可能连续刷新，丢弃上一次请求排队中的回调。
+        self._shipRequest += 1
+        request = self._shipRequest
+        Market.getInstance().getShipListDelayed(event.categoryID, lambda data: self.stage2Callback(data, request))
 
         self.navpanel.ShowNewFitButton(False)
         self.navpanel.ShowSwitchEmptyGroupsButton(True)
@@ -308,7 +263,6 @@ class ShipBrowser(wx.Panel):
         sMkt = Market.getInstance()
 
         ship = sMkt.getItem(shipID)
-        categoryID = ship.group.ID
 
         self.lpane.Freeze()
         self.lpane.RemoveAllChildren()
@@ -319,8 +273,6 @@ class ShipBrowser(wx.Panel):
             self.lpane.Thaw()
             self.navpanel.gotoStage(stage, data)
             return
-
-        self.categoryFitCache[categoryID] = True
 
         self.navpanel.ShowNewFitButton(True)
         self.navpanel.ShowSwitchEmptyGroupsButton(False)
@@ -370,12 +322,13 @@ class ShipBrowser(wx.Panel):
         if query:
             ships = sMkt.searchShips(query)
             fitList = sFit.searchFits(query)
+            counts = dict(sFit.countAllFitsGroupedByShip()) if ships else {}
 
             for ship in ships:
                 shipTrait = ship.traits.display if (ship.traits is not None) else ""  # empty string if no traits
 
                 self.lpane.AddWidget(
-                    ShipItem(self.lpane, ship.ID, (ship.name, shipTrait, len(sFit.getFitsWithShip(ship.ID))),
+                    ShipItem(self.lpane, ship.ID, (ship.name, shipTrait, counts.get(ship.ID, 0)),
                              ship.race, ship.graphicID))
 
             for ID, name, shipID, shipName, booster, timestamp, notes in fitList:

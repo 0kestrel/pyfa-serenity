@@ -17,40 +17,18 @@ import copy
 
 import wx
 
-from gui.utils import anim_effects, color as color_utils, draw
+from gui.attribute_gauge import GaugeBase
+from gui.utils import color as color_utils, draw
 
 
 _t = wx.GetTranslation
 
-class PyGauge(wx.Window):
-    def __init__(self, parent, font, max_range=100, size=(-1, 30), *args,
-                 **kargs):
-
-        super().__init__(parent, size=size, *args, **kargs)
-
-        self._size = size
-
-        self._border_color = wx.BLACK
+class PyGauge(GaugeBase):
+    def __init__(self, parent, font, max_range=100, size=(-1, 30), *args, **kwargs):
+        super().__init__(parent, max_range, True, size, *args, **kwargs)
         self._bar_color = None
         self._bar_gradient = None
-
-        self._border_padding = 0
-        self._max_range = max_range
-        self._value = 0
-
         self._fraction_digits = 0
-
-        self._timer_id = wx.NewId()
-        self._timer = None
-
-        self._oldValue = 0
-
-        self._anim_duration = 500
-        self._anim_step = 0
-        self._period = 20
-        self._anim_value = 0
-        self._anim_direction = 0
-        self.anim_effect = anim_effects.OUT_QUAD
 
         # transition colors used based on how full (or overfilled) the gauge is.
         self.transition_colors = [
@@ -60,27 +38,9 @@ class PyGauge(wx.Window):
             (wx.Colour(255, 128, 0), wx.Colour(255, 0, 0))  # < 103-105%
         ]
 
-        self.gradient_effect = -35
-
-        self._percentage = 0
-        self._old_percentage = 0
-        self._show_remaining = False
-
         self.font = font
-
-        self.SetBackgroundColour(wx.Colour(51, 51, 51))
-
-        self._tooltip = wx.ToolTip("0.00/100.00")
-        self.SetToolTip(self._tooltip)
-
-        self.Bind(wx.EVT_PAINT, self.OnPaint)
-        self.Bind(wx.EVT_TIMER, self.OnTimer)
         self.Bind(wx.EVT_ENTER_WINDOW, self.OnWindowEnter)
         self.Bind(wx.EVT_LEAVE_WINDOW, self.OnWindowLeave)
-        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
-
-    def OnEraseBackground(self, event):
-        pass
 
     def OnWindowEnter(self, event):
         self._show_remaining = True
@@ -89,12 +49,6 @@ class PyGauge(wx.Window):
     def OnWindowLeave(self, event):
         self._show_remaining = False
         self.Refresh()
-
-    def GetBorderColor(self):
-        return self._border_color
-
-    def SetBorderColor(self, color):
-        self._border_color = color
 
     def GetBarColor(self):
         return self._bar_color
@@ -119,104 +73,6 @@ class PyGauge(wx.Window):
                 self._bar_gradient = [gradient]
             else:
                 self._bar_gradient = list(gradient)
-
-    def GetBorderPadding(self):
-        return self._border_padding
-
-    def SetBorderPadding(self, padding):
-        self._border_padding = padding
-
-    def GetRange(self):
-        """ Returns the maximum value of the gauge. """
-        return self._max_range
-
-    def Animate(self):
-        # sFit = Fit.getInstance()
-        if True:
-            if not self._timer:
-                self._timer = wx.Timer(self, self._timer_id)
-
-            self._anim_step = 0
-            self._timer.Start(self._period)
-        else:
-            self._anim_value = self._percentage
-            self.Refresh()
-
-    def SetRange(self, range, reinit=False, animate=True):
-        """
-        Sets the range of the gauge. The gauge length is its
-        value as a proportion of the range.
-        """
-
-        if self._max_range == range:
-            return
-
-        # we cannot have a range of zero (laws of physics, etc), so we set it
-        if range <= 0:
-            self._max_range = 0.01
-        else:
-            self._max_range = range
-
-        if reinit is False:
-            self._old_percentage = self._percentage
-            self._percentage = (self._value / self._max_range) * 100
-        else:
-            self._old_percentage = self._percentage
-            self._percentage = 0
-            self._value = 0
-
-        if animate:
-            self.Animate()
-
-        self._tooltip.SetTip("%.2f/%.2f" % (self._value, self._max_range if self._max_range > 0.01 else 0))
-
-    def GetValue(self):
-        return self._value
-
-    def SetValue(self, value, animate=True):
-        """ Sets the current position of the gauge. """
-        if self._value == value:
-            return
-
-        self._old_percentage = self._percentage
-        self._value = value
-
-        if value < 0:
-            self._value = 0
-
-        self._percentage = (self._value / self._max_range) * 100
-
-        if animate:
-            self.Animate()
-
-        self._tooltip.SetTip("%.2f/%.2f" % (self._value, self._max_range))
-
-    def SetValueRange(self, value, range, reinit=False):
-        """ Set both value and range of the gauge. """
-        range_ = float(range)
-
-        if range_ <= 0:
-            self._max_range = 0.01
-        else:
-            self._max_range = range_
-
-        value = float(value)
-
-        self._value = value
-        if value < 0:
-            self._value = float(0)
-
-        if reinit is False:
-            self._old_percentage = self._percentage
-            self._percentage = (self._value / self._max_range) * 100
-
-        else:
-            self._old_percentage = self._percentage
-            self._percentage = 0
-
-        self.Animate()
-        self._tooltip.SetTip("%.2f/%.2f" %
-                             (self._value, self._max_range if float(self._max_range) > 0.01 else 0))
 
     def OnPaint(self, event):
         dc = wx.AutoBufferedPaintDC(self)
@@ -355,42 +211,3 @@ class PyGauge(wx.Window):
             # text
             dc.SetTextForeground(wx.WHITE)
             dc.DrawLabel(format_.format(value), rect, wx.ALIGN_CENTER)
-
-    def OnTimer(self, event):
-        old_value = self._old_percentage
-        value = self._percentage
-        start = 0
-
-        # -1 = left direction, 1 = right direction
-        direction = 1 if old_value < value else -1
-
-        end = direction * (value - old_value)
-
-        self._anim_direction = direction
-        step = self.anim_effect(self._anim_step, start, end, self._anim_duration)
-
-        self._anim_step += self._period
-
-        if self._timer_id == event.GetId():
-            stop_timer = False
-
-            if self._anim_step > self._anim_duration:
-                stop_timer = True
-
-            # add new value to the animation if we haven't reached our goal
-            # otherwise, stop animation
-            if direction == 1:
-                if old_value + step < value:
-                    self._anim_value = old_value + step
-                else:
-                    stop_timer = True
-            else:
-                if old_value - step > value:
-                    self._anim_value = old_value - step
-                else:
-                    stop_timer = True
-
-            if stop_timer:
-                self._timer.Stop()
-
-            self.Refresh()

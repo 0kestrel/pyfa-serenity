@@ -17,107 +17,74 @@
 # along with pyfa.  If not, see <http://www.gnu.org/licenses/>.
 # ===============================================================================
 
-# noinspection PyPackageRequirements
 import wx
+
+import eos.config
+from eos.utils.spoolSupport import SpoolType, SpoolOptions
 from gui.statsView import StatsView
 from gui.bitmap_loader import BitmapLoader
 from gui.utils.numberFormatter import formatAmount, roundToPrec
-from eos.utils.spoolSupport import SpoolType, SpoolOptions
-import eos.config
 
 _t = wx.GetTranslation
 
-stats = [
-    (
-        "labelRemoteCapacitor", "Capacitor:", "{}{} GJ/s", "capacitorInfo", _t("Capacitor restored"),
-        lambda fit, spool: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, spool, False)).capacitor,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 0, True)).capacitor,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 1, True)).capacitor,
-        3, 0, 0),
-    (
-        "labelRemoteShield", "Shield:", "{}{} HP/s", "shieldActive", _t("Shield restored"),
-        lambda fit, spool: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, spool, False)).shield,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 0, True)).shield,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 1, True)).shield,
-        3, 0, 0),
-    (
-        "labelRemoteArmor", "Armor:", "{}{} HP/s", "armorActive", _t("Armor restored"),
-        lambda fit, spool: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, spool, False)).armor,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 0, True)).armor,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 1, True)).armor,
-        3, 0, 0),
-    (
-        "labelRemoteHull", "Hull:", "{}{} HP/s", "hullActive", _t("Hull restored"),
-        lambda fit, spool: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, spool, False)).hull,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 0, True)).hull,
-        lambda fit: fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, 1, True)).hull,
-        3, 0, 0)]
+# Field on the repair result, title, unit, icon, tooltip.
+stats = (
+    ('capacitor', 'Capacitor:', 'GJ/s', 'capacitorInfo', _t('Capacitor restored')),
+    ('shield', 'Shield:', 'HP/s', 'shieldActive', _t('Shield restored')),
+    ('armor', 'Armor:', 'HP/s', 'armorActive', _t('Armor restored')),
+    ('hull', 'Hull:', 'HP/s', 'hullActive', _t('Hull restored')),
+)
 
 
 class OutgoingViewFull(StatsView):
-    name = "outgoingViewFull"
+    name = 'outgoingViewFull'
 
     def __init__(self, parent):
-        StatsView.__init__(self)
+        super().__init__()
         self.parent = parent
-        self._cachedValues = []
+        self._cachedValues = {}
 
     def getHeaderText(self, fit):
-        return _t("Remote Reps")
+        return _t('Remote Reps')
 
-    def getTextExtentW(self, text):
-        width, height = self.parent.GetTextExtent(text)
-        return width
+    def makeHeading(self, parent, text, image):
+        return BitmapLoader.getStaticBitmap(image + '_big', parent, 'gui')
 
     def populatePanel(self, contentPanel, headerPanel):
-        contentSizer = contentPanel.GetSizer()
-        parent = self.panel = contentPanel
+        self.panel = contentPanel
         self.headerPanel = headerPanel
-
-        sizerOutgoing = wx.GridSizer(1, 4, 0, 0)
-
-        contentSizer.Add(sizerOutgoing, 0, wx.EXPAND, 0)
-
-        for labelName, labelDesc, valueFormat, image, tooltip, val, preSpoolVal, fullSpoolVal, prec, lowest, highest in stats:
-            baseBox = wx.BoxSizer(wx.VERTICAL)
-
-            baseBox.Add(BitmapLoader.getStaticBitmap("%s_big" % image, parent, "gui"), 0, wx.ALIGN_CENTER)
-
-            lbl = wx.StaticText(parent, wx.ID_ANY, valueFormat.format(0, ""))
-            lbl.SetToolTip(wx.ToolTip(tooltip))
-            setattr(self, labelName, lbl)
-
-            baseBox.Add(lbl, 0, wx.ALIGN_CENTER)
-            self._cachedValues.append(0)
-
-            sizerOutgoing.Add(baseBox, 1, wx.ALIGN_LEFT)
+        self._cachedValues.clear()
+        grid = wx.GridSizer(1, len(stats), 0, 0)
+        contentPanel.GetSizer().Add(grid, 0, wx.EXPAND)
+        for field, title, unit, image, tooltip in stats:
+            column = wx.BoxSizer(wx.VERTICAL)
+            column.Add(self.makeHeading(contentPanel, title, image), 0, wx.ALIGN_CENTER)
+            label = wx.StaticText(contentPanel, label='0 ' + unit)
+            label.SetToolTip(tooltip)
+            setattr(self, 'labelRemote' + field.title(), label)
+            column.Add(label, 0, wx.ALIGN_CENTER)
+            grid.Add(column, 1, wx.ALIGN_LEFT)
 
     def refreshPanel(self, fit):
-
-        def formatTooltip(text, preSpool, fullSpool, prec, lowest, highest):
-            if roundToPrec(preSpool, prec) == roundToPrec(fullSpool, prec):
-                return False, text
-            else:
-                return True, "{}\nSpool up: {}-{}".format(
-                    text,
-                    formatAmount(preSpool, prec, lowest, highest),
-                    formatAmount(fullSpool, prec, lowest, highest))
-
-        defaultSpoolValue = eos.config.settings['globalDefaultSpoolupPercentage']
-        counter = 0
-        for labelName, labelDesc, valueFormat, image, tooltip, val, preSpoolVal, fullSpoolVal, prec, lowest, highest in stats:
-            label = getattr(self, labelName)
-            val = val(fit, defaultSpoolValue) if fit is not None else 0
-            preSpoolVal = preSpoolVal(fit) if fit is not None else 0
-            fullSpoolVal = fullSpoolVal(fit) if fit is not None else 0
-            if self._cachedValues[counter] != val:
-                hasSpool, tooltipText = formatTooltip(tooltip, preSpoolVal, fullSpoolVal, prec, lowest, highest)
-                label.SetLabel(valueFormat.format(
-                    formatAmount(val, prec, lowest, highest),
-                    "\u02e2" if hasSpool else ""))
-                label.SetToolTip(wx.ToolTip(tooltipText))
-                self._cachedValues[counter] = val
-            counter += 1
+        # Each spool setting returns all four repair rates together.
+        values = ()
+        if fit is not None:
+            default = eos.config.settings['globalDefaultSpoolupPercentage']
+            values = tuple(fit.getRemoteReps(spoolOptions=SpoolOptions(SpoolType.SPOOL_SCALE, scale, force))
+                           for scale, force in ((default, False), (0, True), (1, True)))
+        for field, _, unit, _, tooltip in stats:
+            rates = tuple(getattr(row, field) for row in values) if values else (0, 0, 0)
+            if self._cachedValues.get(field) == rates:
+                continue
+            current, start, end = rates
+            spools = roundToPrec(start, 3) != roundToPrec(end, 3)
+            if spools:
+                tooltip += '\nSpool up: {}-{}'.format(formatAmount(start, 3, 0, 0), formatAmount(end, 3, 0, 0))
+            label = getattr(self, 'labelRemote' + field.title())
+            suffix = '\u02e2' if spools else ''
+            label.SetLabel(f'{formatAmount(current, 3, 0, 0)}{suffix} {unit}')
+            label.SetToolTip(tooltip)
+            self._cachedValues[field] = rates
         self.layoutIfNeeded()
 
 

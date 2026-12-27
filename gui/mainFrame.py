@@ -443,10 +443,11 @@ class MainFrame(wx.Frame):
         wx.adv.AboutBox(info)
 
     def OnShowGraphFrame(self, event):
-        graphs.GraphFrame.openOne(self)
-
-    def OnShowGraphFrameHidden(self, event):
-        graphs.GraphFrame.openOne(self, includeHidden=True)
+        if not graphs.graphFrame_enabled:
+            self.GetMenuBar().Enable(self.GetMenuBar().graphFrameId, False)
+            wx.MessageBox(_t('Matplotlib failed to import.'), _t('Graphs'), wx.OK | wx.ICON_WARNING, self)
+            return
+        graphs.GraphFrame.openOne(self, includeHidden=event.GetId() == self.hiddenGraphsId)
 
     def OnShowDevTools(self, event):
         DevTools.openOne(parent=self)
@@ -576,7 +577,7 @@ class MainFrame(wx.Frame):
 
         # Graphs
         self.Bind(wx.EVT_MENU, self.OnShowGraphFrame, id=menuBar.graphFrameId)
-        self.Bind(wx.EVT_MENU, self.OnShowGraphFrameHidden, id=self.hiddenGraphsId)
+        self.Bind(wx.EVT_MENU, self.OnShowGraphFrame, id=self.hiddenGraphsId)
 
         toggleSearchBoxId = wx.NewId()
         toggleShipMarketId = wx.NewId()

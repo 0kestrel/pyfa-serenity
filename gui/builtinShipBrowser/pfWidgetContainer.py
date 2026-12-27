@@ -7,18 +7,18 @@ class PFWidgetsContainer(PFListPane):
     def __init__(self, parent):
         PFListPane.__init__(self, parent)
 
-        self.anim = animUtils.LoadAnimation(self, label="", size=(100, 12))
+        # 进度条属于浏览器，切换分类时只销毁列表中的行。
+        self.anim = animUtils.LoadAnimation(parent, label="", size=(100, 12))
         self.anim.Stop()
         self.anim.Show(False)
 
     def ShowLoading(self, mode=True):
         if mode:
-            aweight, aheight = self.anim.GetSize()
-            cweight, cheight = self.GetSize()
-            ax = (cweight - aweight) / 2
-            ay = (cheight - aheight) / 2
-            self.anim.SetPosition((ax, ay))
+            rect = self.GetRect()
+            width, height = self.anim.GetSize()
+            self.anim.SetPosition((rect.x + (rect.width - width) // 2, rect.y + (rect.height - height) // 2))
             self.anim.Show()
+            self.anim.Raise()
             self.anim.Play()
         else:
             self.anim.Stop()

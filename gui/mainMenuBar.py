@@ -17,11 +17,12 @@
 # along with pyfa.  If not, see <http://www.gnu.org/licenses/>.
 # =============================================================================
 
+from importlib.util import find_spec
+
 # noinspection PyPackageRequirements
 import wx
 
 import config
-import graphs
 from service.character import Character
 from service.fit import Fit
 import gui.globalEvents as GE
@@ -96,8 +97,9 @@ class MainMenuBar(wx.MenuBar):
         graphFrameItem = wx.MenuItem(fitMenu, self.graphFrameId, _t("&Graphs") + "\tCTRL+G")
         graphFrameItem.SetBitmap(BitmapLoader.getBitmap("graphs_small", "gui"))
         fitMenu.Append(graphFrameItem)
-        if not graphs.graphFrame_enabled:
-            self.Enable(self.graphFrameId, False)
+        # 此处只检查依赖是否存在；首次打开图表时再加载绘图库和字体。
+        if find_spec('matplotlib') is None:
+            graphFrameItem.Enable(False)
         self.ignoreRestrictionItem = fitMenu.Append(self.toggleIgnoreRestrictionID, _t("Disable Fitting Re&strictions"))
 
         fitMenu.AppendSeparator()

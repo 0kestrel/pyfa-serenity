@@ -28,14 +28,20 @@ from logbook import Logger
 
 pyfalog = Logger(__name__)
 
-# Make sure the saveddata db exists
-if config.savePath and not os.path.exists(config.savePath):
-    os.mkdir(config.savePath)
+# 必须先记下文件是否存在：首次连接本身就会创建空库。
+if config.savePath:
+    os.makedirs(config.savePath, exist_ok=True)
+existing = config.saveDB and os.path.isfile(config.saveDB)
+with db.saveddata_engine.begin() as connection:
+    # SQLite 的旧事务模式不会为 DDL 自动开启事务，避免每张表和索引单独写盘。
+    if connection.dialect.name == 'sqlite' and not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql('BEGIN')
+    db.saveddata_meta.create_all(connection)
+    if not existing:
+        connection.exec_driver_sql('PRAGMA user_version = {}'.format(migration.getAppVersion()))
 
-if config.saveDB and os.path.isfile(config.saveDB):
-    # If database exists, run migration after init'd database
+if existing:
     pyfalog.debug("Run database migration.")
-    db.saveddata_meta.create_all(db.saveddata_engine)
     migration.update(db.saveddata_engine)
 
     # Finds and fixes database corruption issues.
@@ -50,11 +56,3 @@ if config.saveDB and os.path.isfile(config.saveDB):
     database_cleanup_instance.NullDamageTargetPatternValues(db.saveddata_engine)
     database_cleanup_instance.DuplicateSelectedAmmoName(db.saveddata_engine)
     pyfalog.debug("Completed database validation.")
-
-else:
-    # If database does not exist, do not worry about migration. Simply
-    # create and set version
-    pyfalog.debug("Existing database not found, creating new database.")
-    db.saveddata_meta.create_all(db.saveddata_engine)
-    with db.saveddata_engine.begin() as connection:
-        connection.exec_driver_sql('PRAGMA user_version = {}'.format(migration.getAppVersion()))

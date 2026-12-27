@@ -22,6 +22,7 @@ import re
 import threading
 from collections import OrderedDict
 from itertools import chain
+from typing import NamedTuple
 
 # noinspection PyPackageRequirements
 import wx
@@ -40,146 +41,124 @@ from utils.cjk import isStringCjk
 pyfalog = Logger(__name__)
 _t = wx.GetTranslation
 
-# Event which tells threads dependent on Market that it's initialized
-mktRdy = threading.Event()
-
-
 class RegexTokenizationError(Exception):
     pass
 
 
+class ShipRow(NamedTuple):
+    """只向界面传递显示字段，不跨线程共享会话或延迟加载的对象。"""
+    ID: int
+    name: str
+    trait: str
+    race: str | None
+    graphicID: int | None
+
+    @classmethod
+    def fromItem(cls, item):
+        return cls(item.ID, item.name, item.traits.display if item.traits else '', item.race, item.graphicID)
+
+
 class ShipBrowserWorkerThread(threading.Thread):
-    def __init__(self):
-        threading.Thread.__init__(self)
-        pyfalog.debug("Initialize ShipBrowserWorkerThread.")
-        self.name = "ShipBrowser"
+    def __init__(self, market):
+        super().__init__(name='ShipBrowser', daemon=True)
+        self.market = market
         self.running = True
+        self.queue = queue.Queue()
 
     def run(self):
-        self.queue = queue.Queue()
-        self.cache = {}
-        # Wait for full market initialization (otherwise there's high risky
-        # this thread will attempt to init Market which is already being inited)
-        mktRdy.wait(5)
-        self.processRequests()
-
-    def processRequests(self):
-        queue = self.queue
-        cache = self.cache
-        sMkt = Market.getInstance()
-        while True:
-            if not self.running:
-                break
-            try:
-                id_, callback = queue.get()
-                set_ = cache.get(id_)
-                if set_ is None:
-                    set_ = sMkt.getShipList(id_)
-                    cache[id_] = set_
-
-                wx.CallAfter(callback, (id_, set_))
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                pyfalog.critical("Callback failed.")
-                pyfalog.critical(e)
-            finally:
+        cache = {}
+        try:
+            while True:
+                request = self.queue.get()
                 try:
-                    queue.task_done()
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception as e:
-                    pyfalog.critical("Queue task done failed.")
-                    pyfalog.critical(e)
+                    if request is None:
+                        return
+                    if not self.running:
+                        continue
+                    group_id, callback = request
+                    try:
+                        if group_id not in cache:
+                            cache[group_id] = tuple(map(ShipRow.fromItem, self.market.getShipList(group_id)))
+                        rows = cache[group_id]
+                    except Exception:
+                        pyfalog.exception('Could not load ship list')
+                        # 结束加载但不缓存失败，允许再次进入分类时重试。
+                        rows = ()
+                    if self.running:
+                        wx.CallAfter(callback, (group_id, rows))
+                finally:
+                    self.queue.task_done()
+        finally:
+            eos.db.GamedataSession.remove()
 
     def stop(self):
-        self.running = False
+        if self.running:
+            self.running = False
+            self.queue.put(None)
 
 
 class SearchWorkerThread(threading.Thread):
 
-    def __init__(self):
-        threading.Thread.__init__(self)
-        self.name = "SearchWorker"
-        self.jargonLoader = JargonLoader.instance()
-        # load the jargon while in an out-of-thread context, to spot any problems while in the main thread
-        self.jargonLoader.get_jargon()
-        self.jargonLoader.get_jargon().apply('test string'.split())
-        self.running = True
-
-    def run(self):
+    def __init__(self, market):
+        super().__init__(name='SearchWorker', daemon=True)
+        self.market = market
         self.cv = threading.Condition()
         self.searchRequest = None
-        self.processSearches()
+        self.running = True
+        self.jargonLoader = JargonLoader.instance()
+        self.jargonLoader.get_jargon().apply(['test', 'string'])
+        market_filter = or_(types_Category.name.in_(market.SEARCH_CATEGORIES),
+                            types_Group.name.in_(market.SEARCH_GROUPS))
+        fit_filter = or_(types_Category.name.in_(market.FIT_CATEGORIES), types_Group.name.in_(market.FIT_GROUPS))
+        # 分开查询，保留两类结果各自的 100 条上限。
+        self.filters = {'market': (market_filter,), 'implants': (types_Category.name == 'Implant',),
+                        'everything': (fit_filter, market_filter)}
 
-    def processSearches(self):
-        cv = self.cv
+    def run(self):
+        try:
+            while True:
+                with self.cv:
+                    self.cv.wait_for(lambda: not self.running or self.searchRequest is not None)
+                    if not self.running:
+                        return
+                    text, callback, filterName = self.searchRequest
+                    self.searchRequest = None
+                try:
+                    result = self._search(text, filterName)
+                except Exception:
+                    pyfalog.exception('Market search failed')
+                    result = []
+                if self.running:
+                    wx.CallAfter(callback, result)
+                del callback
+        finally:
+            eos.db.GamedataSession.remove()
 
-        while True:
-            if not self.running:
-                break
-            cv.acquire()
-            while self.searchRequest is None:
-                cv.wait()
-
-            request, callback, filterName = self.searchRequest
-            self.searchRequest = None
-            cv.release()
-            sMkt = Market.getInstance()
-            if filterName == 'market':
-                # Rely on category data provided by eos as we don't hardcode them much in service
-                filters = [or_(
-                    types_Category.name.in_(sMkt.SEARCH_CATEGORIES),
-                    types_Group.name.in_(sMkt.SEARCH_GROUPS))]
-            # Used in implant editor
-            elif filterName == 'implants':
-                filters = [types_Category.name == 'Implant']
-            # Actually not everything, just market search + ships
-            elif filterName == 'everything':
-                filters = [
-                    or_(
-                        types_Category.name.in_(sMkt.FIT_CATEGORIES),
-                        types_Group.name.in_(sMkt.FIT_GROUPS)),
-                    or_(
-                        types_Category.name.in_(sMkt.SEARCH_CATEGORIES),
-                        types_Group.name.in_(sMkt.SEARCH_GROUPS))]
-            else:
-                filters = [None]
-
-            if request.strip().lower().startswith('re:'):
-                requestTokens = self._prepareRequestRegex(request[3:])
-            else:
-                requestTokens = self._prepareRequestNormal(request)
-            requestTokens = self.jargonLoader.get_jargon().apply(requestTokens)
-
-            all_results = set()
-            joinedTokens = ' '.join(requestTokens)
-            if (
-                (isStringCjk(joinedTokens) and len(joinedTokens) >= config.minItemSearchLengthCjk)
-                or len(joinedTokens) >= config.minItemSearchLength
-            ):
-                for filter_ in filters:
-                    filtered_results = eos.db.searchItemsRegex(
-                        requestTokens, where=filter_,
-                        join=(types_Item.group, types_Group.category),
-                        eager=("group.category", "metaGroup"))
-                    all_results.update(filtered_results)
-
-            item_IDs = set()
-            # Return only published items, consult with Market service this time
-            for item in all_results:
-                if sMkt.getPublicityByItem(item):
-                    item_IDs.add(item.ID)
-            wx.CallAfter(callback, sorted(item_IDs))
+    def _search(self, text, filterName):
+        text = text.strip()
+        tokens = self._prepareRequestRegex(text[3:]) if text.lower().startswith('re:') else self._prepareRequestNormal(text)
+        tokens = self.jargonLoader.get_jargon().apply(tokens)
+        query = ' '.join(tokens)
+        if len(query) < config.minItemSearchLength and not (
+                isStringCjk(query) and len(query) >= config.minItemSearchLengthCjk):
+            return []
+        ids = set()
+        for condition in self.filters.get(filterName, (None,)):
+            rows = eos.db.searchItemSummaries(tokens, condition)
+            ids.update(row.typeID for row in rows if self.market.getPublicityByItem(row))
+        return sorted(ids)
 
     def scheduleSearch(self, text, callback, filterName=None):
-        self.cv.acquire()
-        self.searchRequest = (text, callback, filterName)
-        self.cv.notify()
-        self.cv.release()
+        with self.cv:
+            if self.running:
+                self.searchRequest = (text, callback, filterName)
+                self.cv.notify()
 
     def stop(self):
-        self.running = False
+        with self.cv:
+            self.running = False
+            self.searchRequest = None
+            self.cv.notify()
 
     def _prepareRequestNormal(self, request):
         # Escape regexp-specific symbols, and un-escape whitespaces
@@ -252,16 +231,6 @@ class Market:
         self.serviceMarketRecentlyUsedModules = SettingsProvider.getInstance().getSettings(
                 "pyfaMarketRecentlyUsedModules", serviceMarketRecentlyUsedModules)
 
-        # Thread which handles search
-        self.searchWorkerThread = SearchWorkerThread()
-        self.searchWorkerThread.daemon = True
-        self.searchWorkerThread.start()
-
-        # Ship browser helper thread
-        self.shipBrowserWorkerThread = ShipBrowserWorkerThread()
-        self.shipBrowserWorkerThread.daemon = True
-        self.shipBrowserWorkerThread.start()
-
         # Items' group overrides
         self.customGroups = set()
         # Limited edition ships
@@ -331,11 +300,13 @@ class Market:
             "Penitence"                   : self.les_grp,  # AT22 prize
         }
 
-        self.ITEMS_FORCEGROUP_R = self.__makeRevDict(self.ITEMS_FORCEGROUP)
-        for grp, itemNames in self.ITEMS_FORCEGROUP_R.items():
-            # pyfa-serenity: 晨曦数据可能缺部分赛事船（如 AT22 Herald/Penitence），
-            # getItem 返回 None 会一路传到 getPublicityByItem 并崩溃，此处过滤掉
-            grp.addItems = [i for i in (self.getItem(i) for i in itemNames) if i is not None]
+        # 只按稳定编号关联额外船型。每个线程查询到的 Group 是不同实例。
+        names = {name: conversions.all.get(name, name) for name in self.ITEMS_FORCEGROUP}
+        by_name = eos.db.getItemIDsByTypeName(names.values())
+        self._extraShipIDs = {}
+        for name, group in self.ITEMS_FORCEGROUP.items():
+            if names[name] in by_name:
+                self._extraShipIDs.setdefault(group.ID, []).append(by_name[names[name]])
         self.customGroups.add(self.les_grp)
 
         # List of items which are forcibly published or hidden
@@ -422,13 +393,8 @@ class Market:
         self.META_MAP["normal"] = frozenset((0, *(mg.ID for mg in eos.db.getMetaGroups() if mg.ID not in nonNormalMetas)))
         self.META_MAP.move_to_end("normal", last=False)
         self.META_MAP_REVERSE = {sv: k for k, v in self.META_MAP.items() for sv in v}
-        self.META_MAP_REVERSE_GROUPED = {}
-        i = 0
-        for mgids in self.META_MAP.values():
-            for mgid in mgids:
-                self.META_MAP_REVERSE_GROUPED[mgid] = i
-            i += 1
         self.META_MAP_REVERSE_INDICES = self.__makeReverseMetaMapIndices()
+        self.META_MAP_REVERSE_GROUPED = self.META_MAP_REVERSE_INDICES
         self.SEARCH_CATEGORIES = (
             "Drone",
             "Module",
@@ -461,10 +427,14 @@ class Market:
                                    2456  # Filaments
                                    )
         self.SHOWN_MARKET_GROUPS = eos.db.getMarketTreeNodeIds(self.ROOT_MARKET_GROUPS)
+        self._marketContents = None
         self.FIT_CATEGORIES = ['Ship']
         self.FIT_GROUPS = ['Citadel', 'Engineering Complex', 'Refinery']
-        # Tell other threads that Market is at their service
-        mktRdy.set()
+        # 所有分类和覆盖规则就绪后再启动后台线程。
+        self.searchWorkerThread = SearchWorkerThread(self)
+        self.shipBrowserWorkerThread = ShipBrowserWorkerThread(self)
+        self.searchWorkerThread.start()
+        self.shipBrowserWorkerThread.start()
 
     @classmethod
     def getInstance(cls):
@@ -476,20 +446,12 @@ class Market:
     def __makeRevDict(orig):
         """Creates reverse dictionary"""
         rev = {}
-        for item, value in list(orig.items()):
-            if value not in rev:
-                rev[value] = set()
-            rev[value].add(item)
+        for item, value in orig.items():
+            rev.setdefault(value, set()).add(item)
         return rev
 
     def __makeReverseMetaMapIndices(self):
-        revmap = {}
-        i = 0
-        for mgids in self.META_MAP.values():
-            for mgid in mgids:
-                revmap[mgid] = i
-            i += 1
-        return revmap
+        return {mgid: index for index, group in enumerate(self.META_MAP.values()) for mgid in group}
 
     @staticmethod
     def getItem(identity, *args, **kwargs):
@@ -727,74 +689,43 @@ class Market:
 
     def getGroupsByCategory(self, cat):
         """Get groups from given category"""
-        groups = set([grp for grp in cat.groups if self.getPublicityByGroup(grp)])
-
-        return groups
+        return {group for group in cat.groups if self.getPublicityByGroup(group)}
 
     @staticmethod
     def getMarketGroupChildren(mg):
-        """Get the children marketGroups of marketGroup."""
-        children = set()
-        for child in mg.children:
-            children.add(child)
-        return children
+        return set(mg.children)
 
     def getItemsByGroup(self, group):
-        """Get items assigned to group"""
-        # Return only public items; also, filter out items
-        # which were forcibly set to other groups
-        groupItems = set(group.items)
-        if hasattr(group, 'addItems'):
-            groupItems.update(group.addItems)
-        items = set([
-            item for item in groupItems
-            if self.getPublicityByItem(item) and self.getGroupByItem(item) == group])
-        return items
+        """Include published items moved here, not those reassigned elsewhere."""
+        extra = self.getItems(self._extraShipIDs.get(group.ID, ()), eager=('group.category', 'traits'))
+        native = () if group.ID == self.les_grp.ID else group.items
+        return {item for item in chain(native, extra)
+                if self.getPublicityByItem(item) and self.getGroupByItem(item).ID == group.ID}
 
     def getItemsByMarketGroup(self, mg, vars_=True):
         """Get items in the given market group"""
-        result = set()
-        # Get items from eos market group
-        baseitms = set(mg.items)
-        # Add hardcoded items to set
-        if mg.ID in self.ITEMS_FORCEDMARKETGROUP_R:
-            forceditms = set(self.getItem(itmn) for itmn in self.ITEMS_FORCEDMARKETGROUP_R[mg.ID])
-            baseitms.update(i for i in forceditms if i is not None)
-        if vars_:
-            parents = set()
-            for item in baseitms:
-                # Add one of the base market group items to result
+        result = set(mg.items)
+        for name in self.ITEMS_FORCEDMARKETGROUP_R.get(mg.ID, ()):
+            item = self.getItem(name)
+            if item is not None:
                 result.add(item)
-                parent = self.getParentItemByItem(item, selfparent=False)
-                # If item has no parent, it's base item (or at least should be)
-                if parent is None:
-                    parents.add(item)
-            # Fetch variations only for parent items
+        if vars_:
+            parents = {item for item in result if self.getParentItemByItem(item, selfparent=False) is None}
             variations = self.getVariationsByItems(parents, alreadyparent=True)
-            for variation in variations:
-                # Exclude items with their own explicitly defined market groups
-                if self.getMarketGroupByItem(variation, parentcheck=False) is None:
-                    result.add(variation)
-        else:
-            result = baseitms
-        # Get rid of unpublished items
-        result = set([item_ for item_ in result if self.getPublicityByItem(item_)])
-        return result
+            result.update(item for item in variations if self.getMarketGroupByItem(item, parentcheck=False) is None)
+        return {item for item in result if self.getPublicityByItem(item)}
 
     def marketGroupHasTypesCheck(self, mg):
         """If market group has any items, return true"""
-        if mg and mg.ID in self.ITEMS_FORCEDMARKETGROUP_R:
-            # This shouldn't occur normally but makes errors more mild when ITEMS_FORCEDMARKETGROUP is outdated.
-            if len(mg.children) > 0 and len(mg.items) == 0:
-                pyfalog.error(("Market group \"{0}\" contains no items and has children. "
-                    "ITEMS_FORCEDMARKETGROUP is likely outdated and will need to be "
-                    "updated for {1} to display correctly.").format(mg, self.ITEMS_FORCEDMARKETGROUP_R[mg.ID]))
+        if self._marketContents is None:
+            self._marketContents = eos.db.getMarketGroupContents()
+        parents, populated = self._marketContents
+        if mg.ID in self.ITEMS_FORCEDMARKETGROUP_R:
+            if mg.ID in parents and mg.ID not in populated:
+                pyfalog.error('Forced market group {} has children but no items', mg.ID)
                 return False
             return True
-        elif len(mg.items) > 0 and len(mg.children) == 0:
-            return True
-        else:
-            return False
+        return mg.ID in populated and mg.ID not in parents
 
     def marketGroupValidityCheck(self, mg):
         """Check market group validity"""
@@ -802,10 +733,7 @@ class Market:
         # when it's declared to have types, but it doesn't contain anything
         if mg.ID in self.FORCEDMARKETGROUP:
             return self.FORCEDMARKETGROUP[mg.ID]
-        if mg.hasTypes and not self.marketGroupHasTypesCheck(mg):
-            return False
-        else:
-            return True
+        return not mg.hasTypes or self.marketGroupHasTypesCheck(mg)
 
     def getIconByMarketGroup(self, mg):
         """Return icon associated to marketgroup"""
@@ -826,29 +754,16 @@ class Market:
                     return ""
 
                 return item.iconID if getattr(item, "icon", None) else ""
-            elif self.getMarketGroupChildren(mg) > 0:
-                kids = self.getMarketGroupChildren(mg)
-                mktGroups = self.getIconByMarketGroup(kids)
-                size = len(mktGroups)
-                return mktGroups.pop() if size > 0 else ""
-            else:
-                return ""
+            # 非叶节点不递归回溯父级，以免在缺图的父子分类间循环。
+            return next((child.iconID for child in mg.children if child.iconID), '')
 
     def getPublicityByItem(self, item):
         """Return if an item is published"""
-        if item.typeName in self.ITEMS_FORCEPUBLISHED:
-            pub = self.ITEMS_FORCEPUBLISHED[item.typeName]
-        else:
-            pub = item.published
-        return pub
+        return self.ITEMS_FORCEPUBLISHED.get(item.typeName, item.published)
 
     def getPublicityByGroup(self, group):
-        """Return if an group is published"""
-        if group.name in self.GROUPS_FORCEPUBLISHED:
-            pub = self.GROUPS_FORCEPUBLISHED[group.name]
-        else:
-            pub = group.published
-        return pub
+        """Return whether a group is published."""
+        return self.GROUPS_FORCEPUBLISHED.get(group.name, group.published)
 
     def getMarketRoot(self):
         """
@@ -856,41 +771,27 @@ class Market:
         Returns a list, where each element is a tuple containing:
         the ID, the name and the icon of the group
         """
-        root = set()
-        for id_ in self.ROOT_MARKET_GROUPS:
-            mg = self.getMarketGroup(id_)
-            root.add(mg)
-
-        return root
+        return set(eos.db.getMarketGroupsByID(self.ROOT_MARKET_GROUPS))
 
     def getShipRoot(self):
-        cat1 = self.getCategory("Ship")
-        cat2 = self.getCategory("Structure")
-        root = set(self.getGroupsByCategory(cat1) | self.getGroupsByCategory(cat2))
-
-        return root
+        return self.getGroupsByCategory(self.getCategory('Ship')) | self.getGroupsByCategory(self.getCategory('Structure'))
 
     def getShipList(self, grpid):
         """Get ships for given group id"""
-        grp = self.getGroup(grpid, eager=("items", "items.group", "items.marketGroup"))
-        ships = self.getItemsByGroup(grp)
-        return ships
+        group = self.getGroup(grpid, eager=('items.group.category', 'items.traits'))
+        return self.getItemsByGroup(group)
 
     def getShipListDelayed(self, id_, callback):
         """Background version of getShipList"""
-        self.shipBrowserWorkerThread.queue.put((id_, callback))
+        if self.shipBrowserWorkerThread.running:
+            self.shipBrowserWorkerThread.queue.put((id_, callback))
 
     def searchShips(self, name):
         """Find ships according to given text pattern"""
         filter_ = types_Category.name.in_(["Ship", "Structure"])
-        results = eos.db.searchItems(name, where=filter_,
-                                     join=(types_Item.group, types_Group.category),
-                                     eager=("group.category", "metaGroup"))
-        ships = set()
-        for item in results:
-            if self.getPublicityByItem(item):
-                ships.add(item)
-        return ships
+        results = eos.db.searchItems(name, where=filter_, join=(types_Item.group, types_Group.category),
+                                     eager=('group.category', 'traits'))
+        return {item for item in results if self.getPublicityByItem(item)}
 
     def searchItems(self, name, callback, filterName=None):
         """Find items according to given text pattern"""
@@ -964,13 +865,11 @@ class Market:
         return items
 
     def getRecentlyUsed(self):
-        recentlyUsedItems = []
-        for itemID in self.serviceMarketRecentlyUsedModules["pyfaMarketRecentlyUsedModules"]:
-            item = self.getItem(itemID)
-            if item is None:
-                self.serviceMarketRecentlyUsedModules["pyfaMarketRecentlyUsedModules"].remove(itemID)
-            recentlyUsedItems.append(item)
-        return recentlyUsedItems
+        history = self.serviceMarketRecentlyUsedModules['pyfaMarketRecentlyUsedModules']
+        items = self.getItems(history, eager=('group.category', 'metaGroup'))
+        if len(items) != len(history):
+            history[:] = [item.ID for item in items]
+        return items
 
     def storeRecentlyUsed(self, itemID):
         recentlyUsedModules = self.serviceMarketRecentlyUsedModules["pyfaMarketRecentlyUsedModules"]

@@ -1,7 +1,6 @@
 # coding: utf-8
 
 import re
-import time
 
 import wx
 from logbook import Logger
@@ -29,13 +28,6 @@ class FitItem(SFItem.SFBrowserItem):
                  itemData=None, graphicID=None,
                  id=wx.ID_ANY, pos=wx.DefaultPosition,
                  size=(0, 40), style=0):
-
-        # =====================================================================
-        # animCount should be 10 if we enable animation in Preferences
-        # =====================================================================
-
-        self.animCount = 0
-        self.selectedDelta = 0
 
         SFItem.SFBrowserItem.__init__(self, parent, size=size)
 
@@ -125,32 +117,7 @@ class FitItem(SFItem.SFBrowserItem):
         self.tcFitName.Bind(wx.EVT_KEY_DOWN, self.editCheckEsc)
         self.mainFrame.Bind(GE.FIT_RENAMED, self.OnFitRename)
 
-        self.animTimerId = wx.NewId()
-        self.animTimer = wx.Timer(self, self.animTimerId)
-        self.animStep = 0
-        self.animPeriod = 10
-        self.animDuration = 100
-
-        self.maxDelta = 48
-
-        self.Bind(wx.EVT_TIMER, self.OnTimer)
-
-        # =====================================================================
-        # DISABLED - it will be added as an option in PREFERENCES
-
-        # if self.shipBrowser.GetActiveStage() != 4 and self.shipBrowser.GetLastStage() !=3:
-        #    self.animTimer.Start(self.animPeriod)
-        # else:
-        #    self.animCount = 0
-        # =====================================================================
-
-        """
-        # Remove this bit as the time stuff is non-functional (works... but not exactly sure what it's meant to do)
-        self.selTimerID = wx.NewId()
-
-        self.selTimer = wx.Timer(self, self.selTimerID)
-        self.selTimer.Start(100)
-        """
+        self.Bind(wx.EVT_WINDOW_DESTROY, self.OnDestroy)
 
         self.Bind(wx.EVT_RIGHT_UP, self.OnContextMenu)
         self.Bind(wx.EVT_MIDDLE_UP, self.OpenNewTab)
@@ -242,43 +209,11 @@ class FitItem(SFItem.SFBrowserItem):
     def GetType(self):
         return 3
 
-    def OnTimer(self, event):
-
-        # @todo: figure out what exactly this is supposed to accomplish
-        if self.selTimerID == event.GetId():
-            ctimestamp = time.time()
-            interval = 5
-            if ctimestamp < self.timestamp + interval:
-                delta = (ctimestamp - self.timestamp) / interval
-                self.selectedDelta = self.CalculateDelta(0x0, self.maxDelta, delta)
-                self.Refresh()
-            else:
-                self.selectedDelta = self.maxDelta
-                self.selTimer.Stop()
-
-        if self.animTimerId == event.GetId():
-            step = self.OUT_QUAD(self.animStep, 0, 10, self.animDuration)
-            self.animCount = 10 - step
-            self.animStep += self.animPeriod
-            if self.animStep > self.animDuration or self.animCount < 0:
-                self.animCount = 0
-                self.animTimer.Stop()
-            self.Refresh()
-
-    @staticmethod
-    def CalculateDelta(start, end, delta):
-        return start + (end - start) * delta
-
-    @staticmethod
-    def OUT_QUAD(t, b, c, d):
-        t = float(t)
-        b = float(b)
-        c = float(c)
-        d = float(d)
-
-        t /= d
-
-        return -c * t * (t - 2) + b
+    def OnDestroy(self, event):
+        # 主窗口的生命周期比列表行长，移除行时也要释放对应的重命名回调。
+        if event.GetEventObject() is self and self.mainFrame:
+            self.mainFrame.Unbind(GE.FIT_RENAMED, handler=self.OnFitRename)
+        event.Skip()
 
     def editLostFocus(self, event):
         self.RestoreEditButton()
@@ -462,17 +397,10 @@ class FitItem(SFItem.SFBrowserItem):
         self.toolbarx = rect.width - self.toolbar.GetWidth() - self.padding
         self.toolbary = (rect.height - self.toolbar.GetHeight()) / 2
 
-        self.toolbarx += self.animCount
-
         self.shipEffx = self.padding + (rect.height - self.shipEffBk.GetWidth()) / 2
         self.shipEffy = (rect.height - self.shipEffBk.GetHeight()) / 2
-
-        self.shipEffx -= self.animCount
-
         self.shipBmpx = self.padding + (rect.height - self.shipBmp.GetWidth()) / 2
         self.shipBmpy = (rect.height - self.shipBmp.GetHeight()) / 2
-
-        self.shipBmpx -= self.animCount
 
         self.textStartx = self.shipEffx + self.shipEffBk.GetWidth() + self.padding
 
@@ -596,7 +524,7 @@ class FitItem(SFItem.SFBrowserItem):
             mFactor = 0.4
 
         elif state == SFItem.SB_ITEM_SELECTED:
-            eFactor = (self.maxDelta - self.selectedDelta) / 100 + 0.25
+            eFactor = 0.73
         else:
             sFactor = 0
 

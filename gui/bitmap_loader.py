@@ -65,18 +65,19 @@ class BitmapLoader:
         if cls.dont_use_cached_bitmaps:
             return cls.loadBitmap(name, location)
 
-        path = "%s%s" % (name, location)
+        cache = cls.cached_bitmaps
+        if cls.max_cached_bitmaps <= 0:
+            cache.clear()
+            return cls.loadBitmap(name, location)
 
-        if len(cls.cached_bitmaps) == cls.max_cached_bitmaps:
-            cls.cached_bitmaps.popitem(False)
-
-        if path not in cls.cached_bitmaps:
-            bmp = cls.loadBitmap(name, location)
-            cls.cached_bitmaps[path] = bmp
+        key = (location, str(name), cls._scale())
+        if key in cache:
+            cache.move_to_end(key)
         else:
-            bmp = cls.cached_bitmaps[path]
-
-        return bmp
+            cache[key] = cls.loadBitmap(name, location)
+        while len(cache) > cls.max_cached_bitmaps:
+            cache.popitem(last=False)
+        return cache[key]
 
     @classmethod
     def getImage(cls, name, location):
@@ -87,10 +88,14 @@ class BitmapLoader:
             return None
 
     @classmethod
+    def _scale(cls):
+        if cls.scaling_factor is not None:
+            return cls.scaling_factor
+        return 1 if 'wxGTK' in wx.PlatformInfo else int(wx.GetApp().GetTopWindow().GetContentScaleFactor())
+
+    @classmethod
     def loadBitmap(cls, name, location):
-        if cls.scaling_factor is None:
-            cls.scaling_factor = 1 if 'wxGTK' in wx.PlatformInfo else int(wx.GetApp().GetTopWindow().GetContentScaleFactor())
-        scale = cls.scaling_factor
+        scale = cls._scale()
 
         filename, img = cls.loadScaledBitmap(name, location, scale)
 

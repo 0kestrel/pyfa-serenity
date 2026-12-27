@@ -19,6 +19,7 @@
 
 import re
 import threading
+from functools import lru_cache
 
 from sqlalchemy import MetaData, create_engine, event, text
 from sqlalchemy.orm import registry, sessionmaker, scoped_session
@@ -38,14 +39,18 @@ class ReadOnlyException(Exception):
     pass
 
 
-def re_fn(expr, item):
+@lru_cache(maxsize=64)
+def _search_pattern(expr):
+    # SQLite 每一行都会回调；无效表达式也只解析一次。
     try:
-        reg = re.compile(expr, re.IGNORECASE)
-    except (SystemExit, KeyboardInterrupt):
-        raise
-    except:
-        return False
-    return reg.search(item) is not None
+        return re.compile(expr, re.IGNORECASE)
+    except (re.error, TypeError, OverflowError, RecursionError):
+        return None
+
+
+def re_fn(expr, item):
+    pattern = _search_pattern(expr)
+    return item is not None and pattern is not None and pattern.search(item) is not None
 
 
 pyfalog.debug('Initializing gamedata')
@@ -65,14 +70,10 @@ gamedata_meta = MetaData()
 GamedataSession = scoped_session(sessionmaker(bind=gamedata_engine, autoflush=False, expire_on_commit=False))
 gamedata_session = GamedataSession()
 
-gamedata_sessions = {threading.get_ident(): gamedata_session}
-
 
 def get_gamedata_session():
-    thread_id = threading.get_ident()
-    if thread_id not in gamedata_sessions:
-        gamedata_sessions[thread_id] = GamedataSession()
-    return gamedata_sessions[thread_id]
+    # scoped_session 已按线程管理会话，额外的全局字典会一直保留已退出线程的连接。
+    return GamedataSession()
 
 
 pyfalog.debug('Getting gamedata version')
