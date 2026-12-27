@@ -16,10 +16,10 @@
 # You should have received a copy of the GNU General Public License
 # along with pyfa.  If not, see <http://www.gnu.org/licenses/>.
 # =============================================================================
-import sys
 import copy
 import itertools
 import json
+from weakref import WeakValueDictionary
 
 from logbook import Logger
 import threading
@@ -33,10 +33,11 @@ import wx
 
 import config
 import eos.db
-from service.esi import Esi
+from service.esi import Esi, RequestHandle
+from service.esiAccess import GenericSsoError
 
 from eos.saveddata.implant import Implant as es_Implant
-from eos.saveddata.character import Character as es_Character, Skill
+from eos.saveddata.character import Character as es_Character
 from eos.saveddata.module import Module as es_Module
 from eos.const import FittingSlot as es_Slot
 from eos.saveddata.fighter import Fighter as es_Fighter
@@ -150,6 +151,7 @@ class Character:
         return cls.instance
 
     def __init__(self):
+        self._fetches = WeakValueDictionary()
         # Simply initializes default characters in case they aren't in the database yet
         self.all0()
         self.all5()
@@ -373,20 +375,45 @@ class Character:
     @staticmethod
     def setSsoCharacter(charID, ssoCharID):
         char = eos.db.getCharacter(charID)
-        if ssoCharID is not None:
-            sso = eos.db.getSsoCharacter(ssoCharID, config.getClientSecret())
-            char.setSsoCharacter(sso, config.getClientSecret())
-        else:
-            char.setSsoCharacter(None, config.getClientSecret())
+        client = config.getClientSecret()
+        # Remove the old relationship through SQLAlchemy before appending its replacement.
+        old = char.getSsoCharacter(client)
+        if old is not None and old.ID != ssoCharID:
+            char.setSsoCharacter(None, client)
+        if ssoCharID is not None and (old is None or old.ID != ssoCharID):
+            sso = eos.db.getSsoCharacter(ssoCharID, client)
+            char.setSsoCharacter(sso, client)
         eos.db.commit()
 
     def apiFetch(self, charID, callback):
-        thread = UpdateAPIThread(charID, (self.apiFetchCallback, callback))
-        thread.start()
+        handle = RequestHandle()
+        self._fetches[charID] = handle
 
-    def apiFetchCallback(self, guiCallback, e=None):
-        eos.db.commit()
-        wx.CallAfter(guiCallback, e)
+        def finish(error=None):
+            if self._fetches.get(charID) is handle:
+                self._fetches.pop(charID)
+            if not handle.cancelled.is_set():
+                callback((type(error), error, error.__traceback__) if error else None)
+
+        def apply(result):
+            try:
+                char = self.getCharacter(charID)
+                linked = char.getSsoCharacter(config.getClientSecret()) if char else None
+                if self._fetches.get(charID) is not handle or not linked or linked.ID != ssoID:
+                    raise GenericSsoError('Character selection changed.')
+                # Only replace the previous sheet after BOTH responses were validated.
+                self.apiUpdateCharSheet(charID, *result)
+            except Exception as exc:
+                finish(exc)
+                return
+            finish()
+
+        try:
+            ssoID = self.getSsoCharacter(charID).ID
+            Esi.getInstance().submitSkills(ssoID, apply, finish, handle)
+        except Exception as exc:
+            wx.CallAfter(finish, exc)
+        return handle
 
     @staticmethod
     def apiUpdateCharSheet(charID, skills, securitystatus):
@@ -485,50 +512,3 @@ class Character:
                 reqs[name] = (level, ID, subs)
                 self._checkRequirements(char, req, subs)
         return reqs
-
-
-class UpdateAPIThread(threading.Thread):
-
-    def __init__(self, charID, callback):
-        threading.Thread.__init__(self)
-
-        self.name = "CheckUpdate"
-        self.callback = callback
-        self.charID = charID
-        self.running = True
-
-    def run(self):
-        try:
-            char = eos.db.getCharacter(self.charID)
-
-            sEsi = Esi.getInstance()
-            sChar = Character.getInstance()
-            ssoChar = sChar.getSsoCharacter(char.ID)
-
-            if not self.running:
-                self.callback[0](self.callback[1])
-                return
-            resp = sEsi.getSkills(ssoChar.ID)
-
-            if not self.running:
-                self.callback[0](self.callback[1])
-                return
-            # todo: check if alpha. if so, pop up a question if they want to apply it as alpha. Use threading events to set the answer?
-            char.clearSkills()
-            for skillRow in resp["skills"]:
-                char.addSkill(Skill(char, skillRow["skill_id"], skillRow["trained_skill_level"]))
-
-            if not self.running:
-                self.callback[0](self.callback[1])
-                return
-            resp = sEsi.getSecStatus(ssoChar.ID)
-            char.secStatus = resp['security_status']
-            self.callback[0](self.callback[1])
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except Exception as ex:
-            pyfalog.warn(ex)
-            self.callback[0](self.callback[1], sys.exc_info())
-
-    def stop(self):
-        self.running = False

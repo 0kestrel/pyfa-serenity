@@ -1,63 +1,40 @@
-# noinspection PyPackageRequirements
-import wx
-from logbook import Logger
-import threading
-import time
 import base64
 import json
+import threading
+from typing import NamedTuple
+
+import wx
+from logbook import Logger
+
 import config
-import re
-
 import eos.db
-from service.const import EsiLoginMethod, EsiSsoMode
 from eos.saveddata.ssocharacter import SsoCharacter
-from service.esiAccess import APIException, GenericSsoError
 import gui.globalEvents as GE
-from gui.ssoLogin import SsoLogin
+from service.const import EsiLoginMethod
+from service.esiAccess import EsiAccess, GenericSsoError
+from service.network import Network, check_access, submit_job
 from service.server import StoppableHTTPServer, AuthHandler
-from service.settings import EsiSettings
-from service.esiAccess import EsiAccess
-import gui.mainFrame
-
-from requests import Session
 
 pyfalog = Logger(__name__)
-_t = wx.GetTranslation
 
 
-class EsiTokenValidationThread(threading.Thread):
-    def __init__(self, chars, callback=None):
-        threading.Thread.__init__(self)
-        self.name = "EsiTokenValidation"
-        self.chars = chars
-        self.callback = callback
-        self.running = True
+class _Credentials(NamedTuple):
+    server: str
+    characterID: int
+    accessToken: str
 
-    def run(self):
-        with config.logging_setup:
-            try:
-                esi = Esi.getInstance()
 
-                for char in self.chars:
-                    if not self.running:
-                        return
+class RequestHandle:
+    """Cancel queued work and UI delivery, not a write already sent to ESI."""
+    def __init__(self):
+        self.cancelled = threading.Event()
 
-                    pyfalog.info(f"Token expired for {char.characterName}, attempting refresh")
-                    try:
-                        esi.refresh(char)
-                        wx.CallAfter(eos.db.save, char)
-                        pyfalog.info(f"Successfully refreshed token for {char.characterName}")
-                    except Exception as e:
-                        pyfalog.error(f"Failed to refresh token for {char.characterName}: {e}")
+    def cancel(self):
+        self.cancelled.set()
 
-            except Exception as e:
-                pyfalog.error(f"Error validating ESI tokens: {e}")
-            finally:
-                if self.callback:
-                    wx.CallAfter(self.callback)
-
-    def stop(self):
-        self.running = False
+    def check(self):
+        if self.cancelled.is_set():
+            raise GenericSsoError('Request cancelled.')
 
 
 class Esi(EsiAccess):
@@ -66,186 +43,231 @@ class Esi(EsiAccess):
     @classmethod
     def getInstance(cls):
         if cls._instance is None:
-            cls._instance = Esi()
-
+            cls._instance = cls()
         return cls._instance
 
     def __init__(self):
-        self.settings = EsiSettings.getInstance()
-
         super().__init__()
-
-        # these will be set when needed
-        self.httpd = None
-        self.state = None
-        self.ssoTimer = None
-
-        self.implicitCharacter = None
-
-        # until I can get around to making proper caching and modifications to said cache, storee deleted fittings here
-        # so that we can easily hide them in the fitting browser
+        self._refreshing = {}
+        self._generation = 0
+        self._auth_versions = {}
         self.fittings_deleted = set()
+        self.httpd = None
+        from gui.mainFrame import MainFrame
+        self.mainFrame = MainFrame.getInstance()
 
-        # need these here to post events
-        import gui.mainFrame  # put this here to avoid loop
-        self.mainFrame = gui.mainFrame.MainFrame.getInstance()
+    def selectServer(self, server):
+        if server != self.server_base:
+            self.init(server)
+            self._generation += 1
+            self.stopServer()
+
+    def _invalidate(self, char_id):
+        self._auth_versions[char_id] = self._auth_versions.get(char_id, 0) + 1
 
     def delSsoCharacter(self, id):
-        char = eos.db.getSsoCharacter(id, config.getClientSecret())
-
-        # There is an issue in which the SSO character is not removed from any linked characters - a reference to the
-        # sso character remains even though the SSO character is deleted which should have deleted the link. This is a
-        # work around until we can figure out why. Manually delete SSOCharacter from all of it's characters
-        for x in char.characters:
-            x._Character__ssoCharacters.remove(char)
+        char = self.getSsoCharacter(id)
+        if not char:
+            return
+        self._invalidate(id)
+        for linked in list(char.characters):
+            linked._Character__ssoCharacters.remove(char)
         eos.db.remove(char)
         wx.PostEvent(self.mainFrame, GE.SsoLogout(charID=id))
 
     def getSsoCharacters(self):
-        chars = eos.db.getSsoCharacters(config.getClientSecret())
-        return chars
+        return eos.db.getSsoCharacters(config.getClientSecret())
 
     def getSsoCharacter(self, id, server=None):
-        char = eos.db.getSsoCharacter(id, config.getClientSecret(), server)
-        eos.db.commit()
-        return char
+        return eos.db.getSsoCharacter(id, config.getClientSecret(), server)
 
-    def getSkills(self, id):
-        char = self.getSsoCharacter(id)
-        resp = super().getSkills(char)
-        return resp.json()
+    def _authorize(self, char_id, ready, failed):
+        """Main-thread fan-out. Never block a worker waiting for another refresh."""
+        try:
+            check_access(Network.EVE)
+            char = self.getSsoCharacter(char_id)
+            if not char:
+                raise GenericSsoError('Character is no longer linked.')
+            server = config.supported_servers[char.server]
+            credentials = _Credentials(char.server, char.characterID, char.accessToken)
+            expired = char.is_token_expired() or not char.accessToken
+            encrypted = char.refreshToken
+        except Exception as exc:
+            wx.CallAfter(failed, exc)
+            return
+        if not expired:
+            ready(credentials)
+            return
 
-    def getSecStatus(self, id):
-        char = self.getSsoCharacter(id)
-        resp = super().getSecStatus(char)
-        return resp.json()
+        version = self._auth_versions.get(char_id, 0)
+        key = (server.name, char_id, version)
+        if key in self._refreshing:
+            self._refreshing[key].append((ready, failed))
+            return
+        self._refreshing[key] = [(ready, failed)]
+        client = EsiAccess(server, self._documents)
 
-    def getFittings(self, id):
-        char = self.getSsoCharacter(id)
-        resp = super().getFittings(char)
-        return resp.json()
+        def complete(response=None, error=None):
+            callbacks = self._refreshing.pop(key)
+            if not self.mainFrame:
+                return
+            if error is None:
+                try:
+                    current = self.getSsoCharacter(char_id)
+                    if (not current or current.server != server.name or current.characterID != credentials.characterID
+                            or version != self._auth_versions.get(char_id, 0) or current.refreshToken != encrypted):
+                        raise GenericSsoError('Character authorization changed.')
+                    # A rotated refresh token must be saved even if the originating window closed.
+                    self.update_token(current, response)
+                    eos.db.save(current)
+                    updated = credentials._replace(accessToken=current.accessToken)
+                except Exception as exc:
+                    error = exc
+            for success, failure in callbacks:
+                # An error dialog or destroyed window must not interrupt the other waiters.
+                if error is None:
+                    wx.CallAfter(success, updated)
+                else:
+                    wx.CallAfter(failure, error)
 
-    def postFitting(self, id, json_str):
-        # @todo: new fitting ID can be recovered from resp.data,
-        char = self.getSsoCharacter(id)
-        resp = super().postFitting(char, json_str)
-        return resp
+        submit_job(lambda: client.refresh_token(encrypted), complete, lambda exc: complete(error=exc))
 
-    def delFitting(self, id, fittingID):
-        char = self.getSsoCharacter(id)
-        super().delFitting(char, fittingID)
-        self.fittings_deleted.add(fittingID)
+    def _submit(self, char_id, work, success, failure, handle):
+        generation = self._generation
+        version = self._auth_versions.get(char_id, 0)
+
+        def check_current():
+            handle.check()
+            if generation != self._generation or version != self._auth_versions.get(char_id, 0):
+                raise GenericSsoError('Server or character authorization changed.')
+
+        def failed(error):
+            if not handle.cancelled.is_set():
+                failure(error)
+
+        def authorized(credentials):
+            def run():
+                check_current()
+                return work(credentials)
+
+            def done(result):
+                try:
+                    check_current()
+                except GenericSsoError as exc:
+                    failed(exc)
+                    return
+                success(result)
+
+            if not handle.cancelled.is_set():
+                submit_job(run, done, failed)
+
+        self._authorize(char_id, authorized, failed)
+        return handle
+
+    def submitFitting(self, action, char_id, payload, on_success, on_error):
+        handle = RequestHandle()
+
+        def work(char):
+            key = (char.server, char.characterID)
+            if action == 'get':
+                result = self.getFittings(char).json()
+            elif action == 'post':
+                result = self.postFitting(char, payload)
+            elif action == 'delete':
+                self.delFitting(char, payload)
+                result = None
+            else:
+                raise ValueError('Unknown fitting action')
+            return key, result
+
+        def done(response):
+            key, result = response
+            if action == 'delete':
+                self.fittings_deleted.add((*key, payload))
+            elif action == 'get':
+                try:
+                    result = [row for row in result if (*key, row['fitting_id']) not in self.fittings_deleted]
+                except (KeyError, TypeError) as exc:
+                    on_error(exc)
+                    return
+            on_success(result)
+
+        return self._submit(char_id, work, done, on_error, handle)
+
+    def submitSkills(self, char_id, on_success, on_error, handle):
+        def work(char):
+            skills = self.getSkills(char).json()['skills']
+            handle.check()
+            status = self.getSecStatus(char).json()['security_status']
+            if not isinstance(skills, list) or type(status) not in (float, int) or not -10 <= status <= 10:
+                raise ValueError('Invalid character data')
+            rows = []
+            for skill in skills:
+                item, level = skill['skill_id'], skill['trained_skill_level']
+                if type(item) is not int or item <= 0 or type(level) is not int or not 0 <= level <= 5:
+                    raise ValueError('Invalid skill data')
+                rows.append({'typeID': item, 'level': level})
+            return rows, status
+
+        return self._submit(char_id, work, on_success, on_error, handle)
 
     def login(self):
-        start_server = self.settings.get('loginMode') == EsiLoginMethod.SERVER and self.server_base.supports_auto_login
-        with gui.ssoLogin.SsoLogin(self.server_base, start_server) as dlg:
-            if dlg.ShowModal() == wx.ID_OK:
-                from gui.esiFittings import ESIExceptionHandler
-
-                try:
-                    if self.server_name == "Serenity":
-                        s = re.search(r'(?<=code=)[a-zA-Z0-9\-_]*', dlg.ssoInfoCtrl.Value.strip())
-                        if s:
-                            # skip state verification and go directly through the auth code processing
-                            self.handleLogin(s.group(0))
-                        else:
-                            pass
-                            # todo: throw error
-                    else:
-                        self.handleServerRequest(json.loads(base64.b64decode(dlg.ssoInfoCtrl.Value.strip())))
-                except GenericSsoError as ex:
-                    pyfalog.error(ex)
-                    with wx.MessageDialog(
-                            self.mainFrame,
-                            str(ex),
-                            _t("SSO Error"),
-                            wx.OK | wx.ICON_ERROR
-                    ) as dlg:
-                        dlg.ShowModal()
-                except APIException as ex:
-                    pyfalog.error(ex)
-                    ESIExceptionHandler(ex)
-                    pass
-
+        from gui.ssoLogin import SsoLogin
+        server = self.server_base
+        auto = self.settings.get('loginMode') == EsiLoginMethod.SERVER and server.supports_auto_login
+        # A login attempt owns its PKCE verifier and state, separate from other requests.
+        with SsoLogin(self, EsiAccess(server, self._documents), auto) as dlg:
+            try:
+                dlg.ShowModal()
+            finally:
+                dlg.stop()
 
     def stopServer(self):
-        pyfalog.debug("Stopping Server")
         if self.httpd:
             self.httpd.stop()
             self.httpd = None
 
-    def startServer(self, port):  # todo: break this out into two functions: starting the server, and getting the URI
-        pyfalog.debug("Starting server")
+    def startServer(self, port, callback):
+        self.stopServer()
+        self.httpd = StoppableHTTPServer(('127.0.0.1', port), AuthHandler)
+        threading.Thread(target=self.httpd.serve, args=(callback,), name='SsoCallbackServer', daemon=True).start()
+        return 'http://localhost:{}'.format(self.httpd.server_port)
 
-        # we need this to ensure that the previous get_request finishes, and then the socket will close
-        if self.httpd:
-            self.stopServer()
-            time.sleep(1)
-
-        self.httpd = StoppableHTTPServer(('localhost', port), AuthHandler)
-        port = self.httpd.socket.getsockname()[1]
-        self.serverThread = threading.Thread(target=self.httpd.serve, args=(self.handleServerRequest,))
-        self.serverThread.name = "SsoCallbackServer"
-        self.serverThread.daemon = True
-        self.serverThread.start()
-
-        return 'http://localhost:{}'.format(port)
-
-    def handleLogin(self, code):
-        auth_response, data = self.auth(code)
-
-        currentCharacter = self.getSsoCharacter(data['name'], self.server_base.name)
-
-        sub_split = data["sub"].split(":")
-
-        if len(sub_split) != 3:
-            raise GenericSsoError("JWT sub does not contain the expected data. Contents: %s" % data["sub"])
-
-        cid = sub_split[-1]
-        if currentCharacter is None:
-            currentCharacter = SsoCharacter(cid, data['name'], config.getClientSecret(), self.server_base.name)
-
-        Esi.update_token(currentCharacter, auth_response)
-
-        eos.db.save(currentCharacter)
-        wx.PostEvent(self.mainFrame, GE.SsoLogin(character=currentCharacter))
-
-    # get (endpoint, char, data?)
-
-    def handleServerRequest(self, message):
-        if not message:
-            raise GenericSsoError("Could not parse out querystring parameters.")
-
+    @staticmethod
+    def validateCallback(message, expected_state):
         try:
-            state_enc = message['state']
-            state = json.loads(base64.b64decode(state_enc))['state']
-        except Exception:
-            raise GenericSsoError("There was a problem decoding state parameter.")
+            state = json.loads(base64.b64decode(message['state']))['state']
+            code = message['code']
+        except (ValueError, KeyError, TypeError):
+            raise GenericSsoError('Could not decode login response.') from None
+        if not expected_state or state != expected_state or not isinstance(code, str) or not code:
+            raise GenericSsoError('OAUTH State Mismatch or missing authorization code.')
+        return code
 
-        if state != self.state:
-            pyfalog.warn("OAUTH state mismatch")
-            raise GenericSsoError("OAUTH State Mismatch.")
-
-        pyfalog.debug("Handling SSO login with: {0}", message)
-
-        self.handleLogin(message['code'])
+    def saveLogin(self, server, result):
+        if server != self.server_base:
+            raise GenericSsoError('SSO server changed.')
+        tokens, data = result
+        sub = data['sub'].split(':')
+        if len(sub) != 3 or not sub[-1].isdigit():
+            raise GenericSsoError('Invalid JWT subject.')
+        cid = int(sub[-1])
+        # The generic name lookup cache does not include the server in its key.
+        current = next((c for c in self.getSsoCharacters()
+                        if c.server == server.name and int(c.characterID) == cid), None)
+        if current is None:
+            current = SsoCharacter(cid, data['name'], config.getClientSecret(), server.name)
+        self.update_token(current, tokens)
+        current.characterName = data['name']
+        eos.db.save(current)
+        self._invalidate(current.ID)
+        wx.PostEvent(self.mainFrame, GE.SsoLogin(character=current))
 
     @classmethod
     def startTokenValidation(cls):
-        # 先查本地角色。没有待刷新的授权时，不初始化联网客户端或请求登录元数据。
-        expiredChars = []
+        if not Network.is_enabled(Network.EVE):
+            return
         for char in eos.db.getSsoCharacters(config.getClientSecret()):
             if char.is_token_expired():
-                expiredChars.append(char)
-            else:
-                pyfalog.debug(f"Token valid for {char.characterName}")
-
-        if not expiredChars:
-            return
-
-        # 有过期角色时仍由主线程先创建实例，避免与登录窗口并发初始化。
-        cls.getInstance()
-        pyfalog.debug("Starting ESI token validation thread")
-        tokenValidationThread = EsiTokenValidationThread(expiredChars)
-        tokenValidationThread.daemon = True
-        tokenValidationThread.start()
+                cls.getInstance()._authorize(char.ID, lambda _: None, lambda exc: pyfalog.warn(
+                    'ESI token refresh failed: {}', type(exc).__name__))

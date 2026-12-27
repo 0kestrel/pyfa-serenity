@@ -49,6 +49,8 @@ class CharacterSelection(wx.Panel):
 
         # cache current selection to fall back in case we choose to open char editor
         self.charCache = None
+        self._fetch = None
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._onDestroy)
 
         self.charChoice = wx.Choice(self)
         mainSizer.Add(self.charChoice, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT | wx.LEFT, 3)
@@ -160,13 +162,26 @@ class CharacterSelection(wx.Panel):
         if event is not None:
             event.Skip()
 
+    def _onDestroy(self, event):
+        if event.GetEventObject() is self and self._fetch:
+            self._fetch.cancel()
+            self._fetch = None
+        event.Skip()
+
     def refreshApi(self, event):
+        if self._fetch:
+            return
         self.btnRefresh.Enable(False)
         sChar = Character.getInstance()
-        sChar.apiFetch(self.getActiveCharacter(), self.refreshAPICallback)
+        charID = self.getActiveCharacter()
+        self._fetchTarget = (charID, sChar.getSsoCharacter(charID).ID)
+        self._fetch = sChar.apiFetch(charID, self.refreshAPICallback)
 
     def refreshAPICallback(self, e=None):
-        self.btnRefresh.Enable(True)
+        if not self or self.IsBeingDeleted():
+            return
+        self._fetch = None
+        self.toggleRefreshButton()
         if e is None:
             self.refreshCharacterList()
         else:
@@ -195,10 +210,11 @@ class CharacterSelection(wx.Panel):
         charID = self.getActiveCharacter()
         sChar = Character.getInstance()
         char = sChar.getCharacter(charID)
-        if sChar.getCharName(charID) not in ("All 0", "All 5") and sChar.getSsoCharacter(char.ID) is not None:
-            self.btnRefresh.Enable(True)
-        else:
-            self.btnRefresh.Enable(False)
+        sso = sChar.getSsoCharacter(char.ID) if char and not char.ro else None
+        if self._fetch and self._fetchTarget != (charID, getattr(sso, 'ID', None)):
+            self._fetch.cancel()
+            self._fetch = None
+        self.btnRefresh.Enable(sso is not None and not self._fetch)
 
     def selectChar(self, charID):
         choice = self.charChoice

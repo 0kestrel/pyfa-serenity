@@ -53,7 +53,6 @@ if os_name == 'Darwin':
 import_these = [
     'numpy.core._dtype_ctypes',  # https://github.com/pyinstaller/pyinstaller/issues/3982
     'sqlalchemy.ext.baked',  # windows build doesn't launch without if when using sqlalchemy 1.3.x
-    'pkg_resources.py2_warn',  # issue 2156
     'configforced'  # pyfa-serenity: eve.db 外置到 exe 同级，config.py 靠 import 它生效
 ]
 
@@ -106,6 +105,11 @@ coll = COLLECT(
     upx=upx,
     name='pyfa',
 )
+
+if os_name == 'Windows':
+    # configforced.gameDB points next to the executable, not inside app/.
+    import shutil
+    shutil.copyfile(os.path.join(SPECPATH, 'eve.db'), os.path.join(DISTPATH, 'pyfa', 'eve.db'))
 
 if platform.system() == 'Darwin':
     info_plist = {

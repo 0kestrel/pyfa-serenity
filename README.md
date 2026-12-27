@@ -2,15 +2,17 @@
 
 EVE Online 配船工具 **pyfa** 的国服（晨曦 / Serenity）数据版。中文界面，离线可用，自带国服舰船、装备和加成数据，解压就能用。
 
-**[下载 Windows 版](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity)**
+**[下载 Windows 版（ZIP）](https://github.com/0kestrel/pyfa-serenity/releases/download/v2.71.0-serenity/pyfa-serenity-2.71.0-win.zip)** · [更新说明](#最近更新)
+
+本次更新的是程序，**只替换 `eve.db` 不会获得网络和界面优化**。旧版用户请先关闭程序，将完整 ZIP 解压到新目录。
 
 ## 安装
 
-1. 到 [Releases · v2.71.0-serenity](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity) 下载 `pyfa-serenity-2.71.0-win.zip`（约 120 MB）
-2. 解压到任意文件夹 —— 别放在 `C:\Program Files` 下，pyfa 要在同目录写配置和日志
+1. 到 [Releases · v2.71.0-serenity](https://github.com/0kestrel/pyfa-serenity/releases/tag/v2.71.0-serenity) 下载 `pyfa-serenity-2.71.0-win.zip`（约 121 MiB）
+2. 解压到可写的新文件夹，保留 `pyfa.exe` 同级的 `app` 目录和 `eve.db`
 3. 双击 `pyfa.exe`
 
-第一次启动会解压图标缓存，要等 20–40 秒，之后再打开就快了。
+默认沿用用户目录下的 `.pyfa` 存档。升级前建议备份，不要让两个版本同时打开同一份存档。想先隔离试用，可在新版程序目录打开 PowerShell，运行 ` .\pyfa.exe --savepath "$PWD\trial-profile" `。
 
 - 界面默认中文，不用手动设置（命令行 `-i zh_CN` 仍可覆盖）
 - 数据版本在菜单「关于」→ EVE Data Version 里看，当前是 `3866423`
@@ -26,11 +28,19 @@ EVE Online 配船工具 **pyfa** 的国服（晨曦 / Serenity）数据版。中
 
 ```
 eve.db                        89,858,048 B  7b5b356f74b007ba38ad1c0f7a20d31bc2cc96bd8cb40039f570877d98a84add
-pyfa-serenity-2.71.0-win.zip 125,904,934 B  2e1aa88a11a3eacabc1fe8d9c6c1e50becfc2a26a68f5f89dd0441f83ee032b7
-pyfa.exe（包内）              17,498,851 B   7663d9ac44b7743a224ef63da81e6e5774a07041ffd187cedd65c224cba1e52f
+pyfa-serenity-2.71.0-win.zip 126,351,901 B  698978330c806566933218834f0e68de4ed66503085f781454771c5e74228e4e
+pyfa.exe（包内）              17,497,023 B  70d0f7ab62d52d6541190fc0b22b6c0a5de50ece7b66f025d63dc387631b78bb
 ```
 
 ## 最近更新
+
+**2026-12-27 · 弱网下继续配船，大列表更快可用**
+
+- **网络与角色**：角色同步、装配导入导出、删除和突变装备查询在后台执行。临时网络故障时，安全读取最多重试一次；导出和删除不会自动重发。若写入超时，请先刷新列表核对结果。批量删除可以停止尚未发送的操作。
+- **市场估价**：新配置默认使用晨曦 CEVE，已有配置保留原价格源。相同报价请求会合并，缓存有效时不联网。取价失败会标出过期报价，缺价显示“—”，晨曦缺价不跨服取价。
+- **搜索和列表**：舰船与配船列表分批显示，不用等待全部条目加载。快速更换搜索词、角色或报价来源时，迟到的旧结果不会覆盖当前内容。
+
+离线测试中，320 条配船的首屏布局从 **593 ms 降至 15 ms**，全部加载从 593 ms 降至 521 ms（隐藏 wx 窗口，3 轮中位数，不含屏幕绘制）。模拟请求延迟 5 秒时，50 ms 界面定时器的最大间隔为 67 ms。测试未使用真实账号或线上写入，实际联网速度取决于网络和服务端。
 
 **2026-12-27 · 启动更快，内存更省**
 
@@ -127,6 +137,10 @@ python tools/serenity/smoke_check.py --db eve.db --pyfa-src . \
 | `gui/builtinContextMenus/__init__.py` + **新增** `boosterAdd.py` | 市场右键「添加增效剂」入口 |
 | `gui/builtinContextMenus/{cargoAddAmmo,fitPilotSecurity}.py` | locale 列误用修复 |
 | `gui/esiFittings.py` / `service/esiAccess.py` / `service/port/esi.py` | ESI 导入导出 flag 归一化（修 HTTP 500） |
+| `service/network.py` / `service/esi.py` / `service/esiAccess.py` | 连接复用、分项开关、请求超时、后台任务与角色令牌刷新合并 |
+| `service/price.py` / `service/marketSources/` | 按来源和星系管理缓存，合并重复报价 |
+| `gui/shipBrowser.py` / `gui/builtinShipBrowser/` | 列表分批布局、延迟创建编辑框、丢弃失效搜索结果 |
+| `tests/test_serenity_*.py` | 网络、ESI、价格、装配窗口和搜索的离线回归测试 |
 | `gui/mainFrame.py` | 启动期语言设置 |
 | `pyfa.py` / `pyfa.spec` | 打包与启动适配（`configforced` 进 import） |
 | `service/{ammo,market,settings}.py` / `service/port/xml.py` | 按 `typeName` / `marketGroupName` 匹配，避免 zh locale 下 synonym 误判 |
@@ -138,7 +152,7 @@ python tools/serenity/smoke_check.py --db eve.db --pyfa-src . \
 
 ## Fork 说明与许可
 
-本项目 fork 自 [pyfa-org/Pyfa](https://github.com/pyfa-org/Pyfa)（GNU GPL v3.0），基于上游 `v2.71.0`（commit `42df937597d87c5a63dafae943c8d2b96846893d`）。原版 pyfa 由 Kadesh（DarkFenX）、Sable Blitzmann 及众多贡献者开发，本项目只做了「改用国服数据」的改造，未获得上游任何形式的背书。原版功能、界面、许可与版权声明全部保留。
+本项目 fork 自 [pyfa-org/Pyfa](https://github.com/pyfa-org/Pyfa)（GNU GPL v3.0），基于上游 `v2.71.0`（commit `42df937597d87c5a63dafae943c8d2b96846893d`）。原版 pyfa 由 Kadesh（DarkFenX）、Sable Blitzmann 及众多贡献者开发。本项目适配国服数据并优化桌面版网络请求和界面交互，未获得上游任何形式的背书。原版许可与版权声明保留。
 
 本项目沿用原版 pyfa 的 **GNU General Public License v3.0**，见 `LICENSE`。原版 pyfa 版权归其作者所有；本 fork 的改动同样以 GPL v3.0 发布。
 

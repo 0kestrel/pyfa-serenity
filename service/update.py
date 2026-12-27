@@ -19,6 +19,7 @@
 
 import calendar
 import threading
+import time
 
 # noinspection PyPackageRequirements
 import dateutil.parser
@@ -28,7 +29,7 @@ from logbook import Logger
 from packaging.version import Version
 
 import config
-from service.network import Network
+from service.network import Network, AccessDisabled, RequestError, AuthenticationError, Error
 from service.settings import UpdateSettings
 
 pyfalog = Logger(__name__)
@@ -36,7 +37,7 @@ pyfalog = Logger(__name__)
 
 class CheckUpdateThread(threading.Thread):
     def __init__(self, callback):
-        threading.Thread.__init__(self)
+        threading.Thread.__init__(self, daemon=True)
         self.name = "CheckUpdate"
         self.callback = callback
         self.settings = UpdateSettings.getInstance()
@@ -45,18 +46,21 @@ class CheckUpdateThread(threading.Thread):
 
     def run(self):
         network = Network.getInstance()
+        if not network.is_enabled(network.UPDATE):
+            return
+        deadline = time.monotonic() + 5
 
         try:
             try:
                 response = network.get(
                     url='https://www.pyfa.io/update_check?pyfa_version={}&client_hash={}'.format(config.version, config.getClientSecret()),
-                    type=network.UPDATE, timeout=5)
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
+                    type=network.UPDATE, budget=deadline - time.monotonic())
+            except (AccessDisabled, RequestError, AuthenticationError, Error):
+                return
+            except Exception:
                 response = network.get(
                     url='https://api.github.com/repos/pyfa-org/Pyfa/releases',
-                    type=network.UPDATE, timeout=5)
+                    type=network.UPDATE, budget=deadline - time.monotonic())
 
             jsonResponse = response.json()
             jsonResponse.sort(
@@ -81,15 +85,17 @@ class CheckUpdateThread(threading.Thread):
                     break
 
                 if rVersion > cVersion:
-                    wx.CallAfter(self.callback, release, rVersion)
+                    wx.CallAfter(self.notify, release, rVersion)
                     break
 
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as e:
-            pyfalog.error("Caught exception in run")
-            pyfalog.error(e)
-            pass
+            pyfalog.info('Update check unavailable: {}', type(e).__name__)
+
+    def notify(self, release, version):
+        if self.running and getattr(self.callback, '__self__', True):
+            self.callback(release, version)
 
     @staticmethod
     def versiontuple(v):
@@ -104,6 +110,8 @@ class Update:
 
     @staticmethod
     def CheckUpdate(callback):
+        if not Network.is_enabled(Network.UPDATE):
+            return
         thread = CheckUpdateThread(callback)
         pyfalog.debug("Starting Check Update Thread.")
         thread.start()

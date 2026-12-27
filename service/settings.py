@@ -276,7 +276,10 @@ class NetworkSettings:
         self.serviceNetworkSettings["login"] = login
         self.serviceNetworkSettings["password"] = password
 
-    def getProxySettingsInRequestsFormat(self) -> dict:
+    def getProxySettingsInRequestsFormat(self, url=None) -> dict:
+        if self.getMode() == self.PROXY_MODE_AUTODETECT and url:
+            from requests.utils import get_environ_proxies
+            return get_environ_proxies(url)
         proxies = {}
         proxy_settings = self.getProxySettings()
         if proxy_settings is not None:
@@ -286,7 +289,7 @@ class NetworkSettings:
             user_pass = ''
             if proxy_auth_details is not None:
                 # construct prefix in form "user:password@"
-                user_pass = '{}:{}@'.format(proxy_auth_details[0], proxy_auth_details[1])
+                user_pass = '{}:{}@'.format(*(urllib.parse.quote(value, safe='') for value in proxy_auth_details))
             proxies = {
                 'http': 'http://' + user_pass + proxy_host_port,
                 'https': 'http://' + user_pass + proxy_host_port

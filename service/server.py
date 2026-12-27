@@ -1,15 +1,8 @@
 import http.server
 import urllib.parse
-import socket
-import threading
-from logbook import Logger
 import socketserver
-import json
-import traceback
 
 from service.esiAccess import APIException, GenericSsoError
-
-pyfalog = Logger(__name__)
 
 # https://github.com/fuzzysteve/CREST-Market-Downloader/
 class AuthHandler(http.server.BaseHTTPRequestHandler):
@@ -24,35 +17,19 @@ class AuthHandler(http.server.BaseHTTPRequestHandler):
 
         parsed_path = urllib.parse.urlparse(self.path)
         parts = {k: ";".join(v) for k, v in urllib.parse.parse_qs(parsed_path.query).items()}
-        is_success = False
         try:
             self.server.callback(parts)
-            pyfalog.info("Successfully logged into EVE.")
-            is_success = True
-            self.send_response(200)
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except (GenericSsoError, APIException) as ex:
-            pyfalog.error("Error logging into EVE")
-            pyfalog.error(ex)
-            self.send_response(400)
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(str.encode(str(ex)))
-        except Exception as ex:
-            pyfalog.error("Error logging into EVE")
-            pyfalog.error(ex)
-            self.send_response(500)
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(str.encode(str(''.join(traceback.format_tb(ex.__traceback__)))))
-
-            # send error
-
-        if is_success:
+        except (GenericSsoError, APIException):
+            status = 400
+        except Exception:
+            status = 500
+        else:
+            # Only acknowledge receipt. Token exchange and saving finish asynchronously.
+            status = 200
             self.server.stop()
+        self.send_response(status)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
 
     def log_message(self, format, *args):
         return
@@ -68,39 +45,22 @@ class StoppableHTTPServer(socketserver.TCPServer):
         self.server_name = host
         self.server_port = port
 
-        # self.settings = CRESTSettings.getInstance()
-
-        self.socket.settimeout(1)
+        self.socket.settimeout(0.25)
+        self.timeout = 0.25
         self.run = True
 
     def get_request(self):
-        while self.run:
-            try:
-                sock, addr = self.socket.accept()
-                sock.settimeout(None)
-                return sock, addr
-            except socket.timeout:
-                pyfalog.warning("Server timed out waiting for connection")
-                pass
+        sock, addr = self.socket.accept()
+        sock.settimeout(5)
+        return sock, addr
 
     def stop(self):
-        pyfalog.warning("Setting pyfa server to stop.")
         self.run = False
 
     def serve(self, callback=None):
         self.callback = callback
-        while self.run:
-            try:
+        try:
+            while self.run:
                 self.handle_request()
-            except TypeError:
-                pyfalog.debug("Caught exception in serve")
-                pass
-
-        self.server_close()
-
-
-if __name__ == "__main__":
-    httpd = StoppableHTTPServer(('', 6461), AuthHandler)
-    t = threading.Thread(target=httpd.serve)
-    input("Press <RETURN> to stop server\n")
-    httpd.stop()
+        finally:
+            self.server_close()

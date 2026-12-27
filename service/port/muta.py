@@ -99,12 +99,23 @@ def parseDynamicItemString(text):
     return None
 
 
-def fetchDynamicItem(dynamicItemData):
+def requestDynamicItem(dynamicItemData, server=None):
     typeID, itemID = dynamicItemData
-    esiData = EsiAccess().getDynamicItem(typeID, itemID).json()
+    esiData = EsiAccess(server).getDynamicItem(typeID, itemID).json()
     baseItemID = esiData['source_type_id']
     mutaplasmidID = esiData['mutator_type_id']
     attrs = {i['attribute_id']: i['value'] for i in esiData['dogma_attributes']}
+    return baseItemID, mutaplasmidID, attrs
+
+
+def resolveDynamicItem(result):
+    baseItemID, mutaplasmidID, attrs = result
     baseItem = fetchItem(baseItemID)
     mutaplasmid = getDynamicItem(mutaplasmidID)
+    if baseItem is None or mutaplasmid is None:
+        raise ValueError('Unknown dynamic item')
     return baseItem, mutaplasmid, attrs
+
+
+def fetchDynamicItem(dynamicItemData):
+    return resolveDynamicItem(requestDynamicItem(dynamicItemData))

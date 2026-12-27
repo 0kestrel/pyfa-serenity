@@ -811,6 +811,8 @@ class APIView(wx.Panel):
 
         self.fetchButton = wx.Button(self, wx.ID_ANY, _t("Get Skills"), wx.DefaultPosition, wx.DefaultSize, 0)
         self.fetchButton.Bind(wx.EVT_BUTTON, self.fetchSkills)
+        self._fetch = None
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._onDestroy)
         fgSizerInput.Add(self.fetchButton, 0, wx.ALL | wx.ALIGN_RIGHT | wx.ALIGN_CENTER_VERTICAL, 10)
 
         pmainSizer.Add(fgSizerInput, 0, wx.EXPAND, 5)
@@ -844,7 +846,22 @@ class APIView(wx.Panel):
         except:
             pass
 
+    def _cancelFetch(self):
+        if self._fetch:
+            self._fetch.cancel()
+            self._fetch = None
+
+    def _onDestroy(self, event):
+        if event.GetEventObject() is self:
+            self._cancelFetch()
+            frame = self.charEditor.mainFrame
+            if frame:
+                frame.Unbind(GE.EVT_SSO_LOGIN, handler=self.ssoListChanged)
+                frame.Unbind(GE.EVT_SSO_LOGOUT, handler=self.ssoListChanged)
+        event.Skip()
+
     def ssoCharChanged(self, event):
+        self._cancelFetch()
         sChar = Character.getInstance()
         activeChar = self.charEditor.entityEditor.getActiveEntity()
         ssoChar = self.getActiveCharacter()
@@ -855,9 +872,19 @@ class APIView(wx.Panel):
         event.Skip()
 
     def fetchSkills(self, evt):
+        if self._fetch:
+            return
         sChar = Character.getInstance()
         char = self.charEditor.entityEditor.getActiveEntity()
-        sChar.apiFetch(char.ID, APIView.fetchCallback)
+        self.fetchButton.Disable()
+        self._fetch = sChar.apiFetch(char.ID, self._finished)
+
+    def _finished(self, e=None):
+        if not self or self.IsBeingDeleted():
+            return
+        self._fetch = None
+        self.fetchButton.Enable(self.getActiveCharacter() is not None)
+        self.fetchCallback(e)
 
     def addCharacter(self, event):
         sEsi = Esi.getInstance()
@@ -874,6 +901,7 @@ class APIView(wx.Panel):
         self.charChanged(event)
 
     def charChanged(self, event):
+        self._cancelFetch()
         sChar = Character.getInstance()
         sEsi = Esi.getInstance()
 
@@ -963,19 +991,11 @@ class SecStatusDialog(wx.Dialog):
 class SkillFetchExceptionHandler:
     def __init__(self, e):
         from gui.esiFittings import ESIExceptionHandler
-        exc_type, exc_value, exc_trace = e
-        if config.debug:
-            exc_value = ''.join(traceback.format_exception(exc_type, exc_value, exc_trace))
-        pyfalog.warn(exc_value)
-
-        try:
-            try:
-                raise exc_value
-            except APIException as ex:
-                pyfalog.error(ex)
-                ESIExceptionHandler(ex)
-        except Exception as ex:
-            pyfalog.error(ex)
+        exc_value = e[1] if isinstance(e, tuple) else e
+        pyfalog.warn('Skill fetch failed: {}', type(exc_value).__name__)
+        if isinstance(exc_value, APIException):
+            ESIExceptionHandler(exc_value)
+        else:
             wx.MessageBox(
                 _t("Error fetching skill information"),
                 _t("Error"), wx.ICON_ERROR | wx.STAY_ON_TOP)

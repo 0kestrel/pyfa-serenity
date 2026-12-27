@@ -18,7 +18,11 @@
 # =============================================================================
 
 # noinspection PyPackageRequirements
+from itertools import chain
+
 import wx
+import config
+from eos.saveddata.price import PriceStatus
 from gui.statsView import StatsView
 from gui.bitmap_loader import BitmapLoader
 from gui.utils.numberFormatter import formatAmount
@@ -28,13 +32,44 @@ from service.settings import MarketPriceSettings
 _t = wx.GetTranslation
 
 
+def _text(zh, en):
+    return zh if config.language == 'zh_CN' else _t(en)
+
+
+def priceStatus(service, prices, updating):
+    source, system = service.market
+    origins = {service.origins.get(p.typeID, (source, system)) for p in prices if p.price}
+    sources = sorted({s for s, _ in origins} or {source})
+    names = {'ceve-market.org (Serenity)': _text('晨曦 CEVE', 'CEVE CN'),
+             'ceve-market.org (Tranquility)': _text('欧服 CEVE', 'CEVE TQ'),
+             'fuzzwork market': 'Fuzzwork'}
+    label = names.get(sources[0], sources[0]) if len(sources) == 1 else _text('多来源', 'Mixed')
+    if any(location is None for _, location in origins):
+        system += '/' + _text('全域', 'Global')
+    states = []
+    if not service.enabled():
+        states.append(_text('离线', 'Offline'))
+    if updating:
+        states.append(_text('更新中', 'Updating'))
+    if any(p.price and (p.status != PriceStatus.fetchSuccess or not p.isValid()) for p in prices):
+        states.append(_text('已过期', 'Stale'))
+    elif any(p.price for p in prices):
+        states.append(_text('缓存', 'Cached'))
+    if not updating and any(not p.price for p in prices):
+        states.append(_text('缺价', 'Missing'))
+    info = '\n'.join(sorted(f'{s} · {loc or _text("全域", "Global")}' for s, loc in origins or {service.market}))
+    return ' · '.join([label, system, *states]), info
+
+
 class PriceViewFull(StatsView):
     name = "priceViewFull"
+    minimal = False
 
     def __init__(self, parent):
         StatsView.__init__(self)
         self.parent = parent
         self.settings = MarketPriceSettings.getInstance()
+        self._revision = 0
 
     def getHeaderText(self, fit):
         return _t("Price")
@@ -51,13 +86,15 @@ class PriceViewFull(StatsView):
         headerContentSizer.Add(self.labelEMStatus)
         headerPanel.GetParent().AddToggleItem(self.labelEMStatus)
 
-        gridPrice = wx.GridSizer(2, 3, 0, 0)
+        gridPrice = wx.GridSizer(1 if self.minimal else 2, 3, 0, 0)
         contentSizer.Add(gridPrice, 0, wx.EXPAND | wx.ALL, 0)
         for _type, label in (
                 ("ship", _t("Ship")), ("fittings", _t("Fittings")), ("character", _t("Character")),
                 ("drones", _t("Drones")), ("cargoBay", _t("Cargo bay")), ("total", _t("Total"))
         ):
-            if _type in "ship":
+            if self.minimal and _type not in ('ship', 'fittings', 'total'):
+                continue
+            if _type == "ship":
                 image = "ship_big"
             elif _type in ("fittings", "total"):
                 image = "%sPrice_big" % _type
@@ -77,90 +114,56 @@ class PriceViewFull(StatsView):
             hbox = wx.BoxSizer(wx.HORIZONTAL)
             vbox.Add(hbox)
 
-            lbl = wx.StaticText(contentPanel, wx.ID_ANY, "0.00 ISK")
+            lbl = wx.StaticText(contentPanel, wx.ID_ANY, "—")
             setattr(self, "labelPrice%s" % _type.capitalize(), lbl)
             hbox.Add(lbl, 0, wx.ALIGN_LEFT)
 
     def refreshPanel(self, fit):
+        self._revision += 1
+        revision = self._revision
+        updating = False
         if fit is not None:
-            self.fit = fit
-            fit_items = set(Fit.fitItemIter(fit))
-            Price.getInstance().getPrices(fit_items, self.processPrices, fetchTimeout=30)
-            self.labelEMStatus.SetLabel("Updating prices...")
+            def done(prices):
+                if updating and revision == self._revision and self.panel and self.headerPanel:
+                    self.refreshPanelPrices(fit)
 
-        self.refreshPanelPrices(fit)
-        self.layoutIfNeeded()
+            updating = Price.getInstance().getPrices(Fit.fitItemIter(fit), done)
+        self.refreshPanelPrices(fit, updating)
 
-    def refreshPanelPrices(self, fit=None):
+    def refreshPanelPrices(self, fit=None, updating=False):
+        groups = {key: [] for key in ('Ship', 'Fittings', 'Drones', 'Cargobay', 'Character')}
+        if fit is not None:
+            service = Price.getInstance()
+            groups['Ship'] = [(service.cached(fit.ship.item), 1)]
+            groups['Fittings'] = [(service.cached(m.item), 1) for m in fit.modules if not m.isEmpty]
+            groups['Drones'] = [(service.cached(d.item), d.amount) for d in chain(fit.drones, fit.fighters)]
+            groups['Cargobay'] = [(service.cached(c.item), c.amount) for c in fit.cargo]
+            groups['Character'] = [(service.cached(i.item), 1) for i in chain(fit.boosters, fit.appliedImplants)]
+            prices = [p for p, amount in chain.from_iterable(groups.values())]
+            status, info = priceStatus(service, prices, updating)
+        else:
+            status, info = '', ''
+        self.labelEMStatus.SetLabel(status)
+        self.labelEMStatus.SetToolTip(info)
 
-        ship_price = 0
-        module_price = 0
-        drone_price = 0
-        fighter_price = 0
-        cargo_price = 0
-        booster_price = 0
-        implant_price = 0
-
-        if fit:
-            ship_price = fit.ship.item.price.price
-
-            if fit.modules:
-                for module in fit.modules:
-                    if not module.isEmpty:
-                        module_price += module.item.price.price
-
-            if fit.drones:
-                for drone in fit.drones:
-                    drone_price += drone.item.price.price * drone.amount
-
-            if fit.fighters:
-                for fighter in fit.fighters:
-                    fighter_price += fighter.item.price.price * fighter.amount
-
-            if fit.cargo:
-                for cargo in fit.cargo:
-                    cargo_price += cargo.item.price.price * cargo.amount
-
-            if fit.boosters:
-                for booster in fit.boosters:
-                    booster_price += booster.item.price.price
-
-            if fit.appliedImplants:
-                for implant in fit.appliedImplants:
-                    implant_price += implant.item.price.price
-
-        total_price = 0
-        total_price += ship_price
-        total_price += module_price
-        if self.settings.get("drones"):
-            total_price += drone_price + fighter_price
-        if self.settings.get("cargo"):
-            total_price += cargo_price
-        if self.settings.get("character"):
-            total_price += booster_price + implant_price
-
-        self.labelPriceShip.SetLabel("%s ISK" % formatAmount(ship_price, 3, 3, 9, currency=True))
-        self.labelPriceShip.SetToolTip(wx.ToolTip('{:,.2f} ISK'.format(ship_price)))
-
-        self.labelPriceFittings.SetLabel("%s ISK" % formatAmount(module_price, 3, 3, 9, currency=True))
-        self.labelPriceFittings.SetToolTip(wx.ToolTip('{:,.2f} ISK'.format(module_price)))
-
-        self.labelPriceDrones.SetLabel("%s ISK" % formatAmount(drone_price + fighter_price, 3, 3, 9, currency=True))
-        self.labelPriceDrones.SetToolTip(wx.ToolTip('{:,.2f} ISK'.format(drone_price + fighter_price)))
-
-        self.labelPriceCargobay.SetLabel("%s ISK" % formatAmount(cargo_price, 3, 3, 9, currency=True))
-        self.labelPriceCargobay.SetToolTip(wx.ToolTip('{:,.2f} ISK'.format(cargo_price)))
-
-        self.labelPriceCharacter.SetLabel("%s ISK" % formatAmount(booster_price + implant_price, 3, 3, 9, currency=True))
-        self.labelPriceCharacter.SetToolTip(wx.ToolTip('{:,.2f} ISK'.format(booster_price + implant_price)))
-
-        self.labelPriceTotal.SetLabel("%s ISK" % formatAmount(total_price, 3, 3, 9, currency=True))
-        self.labelPriceTotal.SetToolTip(wx.ToolTip('{:,.2f} ISK'.format(total_price)))
-
-    def processPrices(self, prices):
-        self.refreshPanelPrices(self.fit)
-
-        self.labelEMStatus.SetLabel("")
+        total = groups['Ship'] + groups['Fittings']
+        for key, option in (('Drones', 'drones'), ('Cargobay', 'cargo'), ('Character', 'character')):
+            if self.settings.get(option):
+                total.extend(groups[key])
+        groups['Total'] = total
+        for key, entries in groups.items():
+            label = getattr(self, 'labelPrice' + key, None)
+            if label is None:
+                continue
+            known = [p.price * count for p, count in entries if p.price]
+            if not known:
+                label.SetLabel('—')
+                label.SetToolTip('—')
+                continue
+            amount = sum(known)
+            suffix = ' +' if len(known) < len(entries) else ''
+            label.SetLabel('%s ISK%s' % (formatAmount(amount, 3, 3, 9, currency=True), suffix))
+            label.SetToolTip('{:,.2f} ISK'.format(amount) + (_text('（部分缺价）', ' (partial)') if suffix else ''))
         self.layoutIfNeeded()
 
 

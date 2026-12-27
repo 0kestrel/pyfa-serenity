@@ -223,6 +223,8 @@ class MainFrame(wx.Frame):
         self.activeStatsWnd = None
 
         self.Bind(wx.EVT_CLOSE, self.OnClose)
+        self._pendingItem = None
+        self.Bind(GE.FIT_CHANGED, self._checkPendingItem)
 
         # Show ourselves
         self.Show()
@@ -392,6 +394,7 @@ class MainFrame(wx.Frame):
             ms.DeletePage(0)
 
     def OnClose(self, event):
+        self._pendingItem = None
         self.UpdateMainFrameAttribs()
 
         # save open fits
@@ -766,22 +769,71 @@ class MainFrame(wx.Frame):
         else:
             self.marketBrowser.search.Focus()
 
+    def _checkPendingItem(self, event):
+        if self._pendingItem and self._pendingItem[0] != self.getActiveFit():
+            self._pendingItem = None
+            self.SetStatusText('')
+        event.Skip()
+
+    def _requestItem(self, fitID, data):
+        from service.network import submit_job, AccessDisabled
+        from service.port.muta import requestDynamicItem, resolveDynamicItem
+        from service.settings import EsiSettings
+        settings = EsiSettings.getInstance()
+        token = (fitID, data, settings.get('server'))
+        if self._pendingItem == token:
+            return
+        self._pendingItem = token
+        if not self.GetStatusBar():
+            self.CreateStatusBar()
+        zh = config.language == 'zh_CN'
+        self.SetStatusText('正在查询突变装备…' if zh else 'Loading mutated item…')
+
+        def finish(result=None, error=None):
+            if not self or self.IsBeingDeleted() or self._pendingItem is not token:
+                return
+            self._pendingItem = None
+            self.SetStatusText('')
+            if fitID != self.getActiveFit() or token[2] != settings.get('server'):
+                return
+            if error is None:
+                try:
+                    self._importItem(fitID, resolveDynamicItem(result))
+                    return
+                except Exception as exc:
+                    error = exc
+            if isinstance(error, AccessDisabled):
+                msg = '请在网络设置中启用 EVE 访问后重新导入。' if zh else 'Enable EVE network access and import again.'
+            else:
+                msg = '突变装备导入失败，请检查链接和网络后重新导入。' if zh else 'Import failed. Check the item link and connection, then retry.'
+            self.SetStatusText(msg)
+
+        server = config.supported_servers[token[2]]
+        submit_job(lambda: requestDynamicItem(data, server), finish, lambda e: finish(error=e))
+
+    def _importItem(self, activeFit, item):
+        baseItem, mutaplasmidItem, mutations = item
+        if not mutaplasmidItem:
+            self.command.Submit(cmd.GuiAddLocalModuleCommand(activeFit, baseItem.ID))
+        elif baseItem.isDrone:
+            self.command.Submit(cmd.GuiImportLocalMutatedDroneCommand(
+                activeFit, baseItem, mutaplasmidItem, mutations, amount=1))
+        else:
+            self.command.Submit(cmd.GuiImportLocalMutatedModuleCommand(
+                activeFit, baseItem, mutaplasmidItem, mutations))
+
     def importFromClipboard(self, event):
         clipboard = fromClipboard()
         activeFit = self.getActiveFit()
         try:
-            importType, importData = Port().importFitFromBuffer(clipboard, activeFit)
+            importType, importData = Port().importFitFromBuffer(clipboard, activeFit, deferDynamic=True)
+            if importType == 'DynamicItem':
+                return self._requestItem(activeFit, importData)
+            self._pendingItem = None
+            if self.GetStatusBar():
+                self.SetStatusText('')
             if importType == "FittingItem":
-                baseItem, mutaplasmidItem, mutations = importData[0]
-                if mutaplasmidItem:
-                    if baseItem.isDrone:
-                        self.command.Submit(cmd.GuiImportLocalMutatedDroneCommand(
-                            activeFit, baseItem, mutaplasmidItem, mutations, amount=1))
-                    else:
-                        self.command.Submit(cmd.GuiImportLocalMutatedModuleCommand(
-                            activeFit, baseItem, mutaplasmidItem, mutations))
-                else:
-                    self.command.Submit(cmd.GuiAddLocalModuleCommand(activeFit, baseItem.ID))
+                self._importItem(activeFit, importData[0])
                 return
             if importType == "AdditionsDrones":
                 if self.command.Submit(cmd.GuiImportLocalDronesCommand(activeFit, [(i.ID, a, m) for i, a, m in importData[0]])):
@@ -805,8 +857,8 @@ class MainFrame(wx.Frame):
                 return
         except (KeyboardInterrupt, SystemExit):
             raise
-        except:
-            pyfalog.error("Attempt to import failed:\n{0}", clipboard)
+        except Exception as exc:
+            pyfalog.error('Clipboard import failed: {}', type(exc).__name__)
         else:
             self._openAfterImport(importData)
 

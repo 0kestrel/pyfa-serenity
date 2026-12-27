@@ -77,6 +77,8 @@ class NavigationPanel(SFItem.SFBrowserItem):
         # self.BrowserSearchBox.Bind(wx.EVT_KILL_FOCUS, self.OnBrowserSearchBoxLostFocus)
         self.BrowserSearchBox.Bind(wx.EVT_KEY_DOWN, self.OnBrowserSearchBoxKeyPress)
         self.BrowserSearchBox.Bind(wx.EVT_TEXT, self.OnScheduleSearch)
+        self.searchTimer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.OnSearchTimer, self.searchTimer)
 
         self.SetMinSize(size)
         self.shipBrowser = self.Parent
@@ -85,23 +87,34 @@ class NavigationPanel(SFItem.SFBrowserItem):
         self.Bind(wx.EVT_SIZE, self.OnResize)
 
     def OnScheduleSearch(self, event):
+        self.searchTimer.Stop()
         search = self.BrowserSearchBox.GetValue()
         # Make sure we do not count wildcards as search symbol
-        realsearch = search.replace('*', '').replace('?', '')
+        realsearch = search.replace('*', '').replace('?', '').strip()
         minChars = 1 if isStringCjk(realsearch) else 3
+        if self.shipBrowser.GetActiveStage() == 4:
+            self.shipBrowser.lpane.RemoveAllChildren()
+            self.shipBrowser.lastdata = self.lastSearch = ''
         if len(realsearch) >= minChars:
-            self.lastSearch = search
-            wx.PostEvent(self.shipBrowser, SearchSelected(text=search, back=False))
+            self.searchTimer.StartOnce(max(1, Fit.getInstance().serviceFittingOptions['marketSearchDelay']))
+
+    def OnSearchTimer(self, event):
+        if self and not self.IsBeingDeleted():
+            self.shipBrowser.searchStage(SearchSelected(text=self.BrowserSearchBox.GetValue(), back=False))
 
     def ToggleSearchBox(self):
+        self.searchTimer.Stop()
         if self.BrowserSearchBox.IsShown():
             self.BrowserSearchBox.Show(False)
         else:
             self.BrowserSearchBox.Show(True)
-            self.BrowserSearchBox.ChangeValue("")
+            self.BrowserSearchBox.ChangeValue(self.lastSearch if self.shipBrowser.GetActiveStage() == 4 else '')
+            self.BrowserSearchBox.SelectAll()
         self.BrowserSearchBox.SetFocus()
 
     def OnBrowserSearchBoxEnter(self, event):
+        if self.searchTimer.IsRunning():
+            self.OnSearchTimer(event)
         self.OnBrowserSearchBoxLostFocus(None)
 
     def OnBrowserSearchBoxLostFocus(self, event):
@@ -111,6 +124,7 @@ class NavigationPanel(SFItem.SFBrowserItem):
         keycode = event.GetKeyCode()
         modifiers = event.GetModifiers()
         if keycode == wx.WXK_ESCAPE and modifiers == wx.MOD_NONE:
+            self.searchTimer.Stop()
             self.BrowserSearchBox.Show(False)
         elif keycode == wx.WXK_BACK and modifiers == wx.MOD_CONTROL:
             HandleCtrlBackspace(self.BrowserSearchBox)
@@ -273,7 +287,6 @@ class NavigationPanel(SFItem.SFBrowserItem):
         elif stage == 3:
             wx.PostEvent(self.Parent, Stage3Selected(shipID=data))
         elif stage == 4:
-            self.shipBrowser._activeStage = 4
             wx.PostEvent(self.Parent, SearchSelected(text=data, back=True))
         elif stage == 5:
             wx.PostEvent(self.Parent, ImportSelected(fits=data))

@@ -23,7 +23,7 @@ class ShipBrowser(wx.Panel):
     def __init__(self, parent):
         wx.Panel.__init__(self, parent, style=0)
 
-        self._lastWidth = 0
+        self._refreshPending = False
         self._activeStage = 1
         self._lastStage = 0
         self.browseHist = []
@@ -82,6 +82,7 @@ class ShipBrowser(wx.Panel):
         self.Bind(EVT_SB_IMPORT_SEL, self.importStage)
 
         self.mainFrame.Bind(GE.FIT_CHANGED, self.RefreshList)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._onDestroy)
 
         self.stage1(None)
 
@@ -103,16 +104,26 @@ class ShipBrowser(wx.Panel):
 
         stage = self.GetActiveStage()
         if stage in (3, 4, 5):
-            self.lpane.RefreshList(True)
+            self._scheduleRefresh()
 
     def SizeRefreshList(self, event):
-        self.Layout()
-        self.lpane.Layout()
-        self.lpane.RefreshList(True)
+        self._scheduleRefresh()
         event.Skip()
 
-    def __del__(self):
-        pass
+    def _scheduleRefresh(self):
+        if not self._refreshPending:
+            self._refreshPending = True
+            wx.CallAfter(self._refreshRows)
+
+    def _refreshRows(self):
+        self._refreshPending = False
+        if self and not self.IsBeingDeleted():
+            self.lpane.RefreshList(True)
+
+    def _onDestroy(self, event):
+        if event.GetEventObject() is self and self.mainFrame:
+            self.mainFrame.Unbind(GE.FIT_CHANGED, handler=self.RefreshList)
+        event.Skip()
 
     def GetActiveStage(self):
         return self._activeStage
@@ -144,6 +155,7 @@ class ShipBrowser(wx.Panel):
         return self.racesFilter[race]
 
     def stage1(self, event):
+        self.navpanel.searchTimer.Stop()
         self.navpanel.ToggleRecentShips(False, False)
         self._lastStage = self._activeStage
         self._activeStage = 1
@@ -195,33 +207,37 @@ class ShipBrowser(wx.Panel):
 
     def stage2Callback(self, data, request):
         category_id, rows = data
-        if not self or self.GetActiveStage() != 2 or category_id != self._stage2Data or request != self._shipRequest:
+        if (not self or self.IsBeingDeleted() or self.GetActiveStage() != 2 or
+                category_id != self._stage2Data or request != self._shipRequest):
             return
         self.navpanel.ToggleRecentShips(False, False)
         ships = sorted(rows, key=self.raceNameKey)
         races = list(dict.fromkeys(ship.race for ship in ships if ship.race))
         selected = {race for race in races if self.racesFilter.get(race)}
         counts = dict(Fit.getInstance().countAllFitsGroupedByShip())
-        for ship in ships:
-            fits = counts.get(ship.ID, 0)
-            if self.filterShipsWithNoFits and not fits:
-                continue
-            if selected and ship.race and ship.race not in selected:
-                continue
-            info = (ship.name, ship.trait, fits)
-            self.lpane.AddWidget(ShipItem(self.lpane, ship.ID, info, ship.race, ship.graphicID))
+        hideEmpty = self.filterShipsWithNoFits
+
+        def widgets():
+            for ship in ships:
+                fits = counts.get(ship.ID, 0)
+                if hideEmpty and not fits:
+                    continue
+                if selected and ship.race and ship.race not in selected:
+                    continue
+                info = (ship.name, ship.trait, fits)
+                yield ShipItem(self.lpane, ship.ID, info, ship.race, ship.graphicID)
 
         self.raceselect.RebuildRaces(races)
 
         self.lpane.ShowLoading(False)
 
-        self.lpane.RefreshList()
-
         if self.showRacesFilterInStage2Only:
             self.raceselect.Show(True)
             self.Layout()
+        self.lpane.AddWidgets(widgets())
 
     def stage2(self, event):
+        self.navpanel.searchTimer.Stop()
         self._lastStage = self._activeStage
         self._activeStage = 2
         self.lastdata = self._stage2Data = event.categoryID
@@ -241,18 +257,13 @@ class ShipBrowser(wx.Panel):
         return info[1]
 
     def stage3(self, event):
+        self.navpanel.searchTimer.Stop()
         self.navpanel.ToggleRecentShips(False, False)
         self.lpane.ShowLoading(False)
 
-        # If back is False, do not append to history. This could be us calling
-        # the stage from previous history, creating / copying fit, etc.
-        # We also have to use conditional for search stage since it's last data
-        # is kept elsewhere
+        # Don't append to history on return, creation or copying a fit.
         if getattr(event, "back", False):
-            if self._activeStage == 4 and self.navpanel.lastSearch != "":
-                self.browseHist.append((4, self.navpanel.lastSearch))
-            else:
-                self.browseHist.append((self._activeStage, self.lastdata))
+            self.browseHist.append((self._activeStage, self.lastdata))
 
         shipID = event.shipID
         self.lastdata = shipID
@@ -264,13 +275,11 @@ class ShipBrowser(wx.Panel):
 
         ship = sMkt.getItem(shipID)
 
-        self.lpane.Freeze()
         self.lpane.RemoveAllChildren()
         fitList = sFit.getFitsWithShip(shipID)
 
         if len(fitList) == 0:
             stage, data = self.browseHist.pop()
-            self.lpane.Thaw()
             self.navpanel.gotoStage(stage, data)
             return
 
@@ -289,73 +298,62 @@ class ShipBrowser(wx.Panel):
 
         shipTrait = ship.traits.display if (ship.traits is not None) else ""  # empty string if no traits
 
-        for ID, name, booster, timestamp, notes, graphicID in fitList:
-            self.lpane.AddWidget(FitItem(self.lpane, ID, (shipName, shipTrait, name, booster, timestamp, notes), shipID, graphicID=graphicID))
-
-        self.lpane.RefreshList()
-        self.lpane.Thaw()
+        self.lpane.AddWidgets(
+            FitItem(self.lpane, ID, (shipName, shipTrait, name, booster, timestamp, notes), shipID, graphicID=graphicID)
+            for ID, name, booster, timestamp, notes, graphicID in fitList)
         self.raceselect.RebuildRaces(self.RACE_ORDER)
 
     def searchStage(self, event):
-
+        self.navpanel.searchTimer.Stop()
         self.lpane.ShowLoading(False)
 
         self.navpanel.ShowNewFitButton(False)
         self.navpanel.ShowSwitchEmptyGroupsButton(False)
 
-        if not event.back:
-            if self._activeStage != 4:
-                if len(self.browseHist) > 0:
-                    self.browseHist.append((self._activeStage, self.lastdata))
-                else:
-                    self.browseHist.append((1, 0))
-            self._lastStage = self._activeStage
-            self._activeStage = 4
-
-        sMkt = Market.getInstance()
-        sFit = Fit.getInstance()
-        query = event.text
-
-        self.lpane.Freeze()
-
+        if not event.back and self._activeStage != 4:
+            self.browseHist.append((self._activeStage, self.lastdata) if self.browseHist else (1, 0))
+        self._lastStage = self._activeStage
+        self._activeStage = 4
+        self.lastdata = self.navpanel.lastSearch = event.text
+        if event.back and self.navpanel.BrowserSearchBox.GetValue() != event.text:
+            self.navpanel.BrowserSearchBox.ChangeValue(event.text)
         self.lpane.RemoveAllChildren()
-        if query:
-            ships = sMkt.searchShips(query)
-            fitList = sFit.searchFits(query)
-            counts = dict(sFit.countAllFitsGroupedByShip()) if ships else {}
-
-            for ship in ships:
-                shipTrait = ship.traits.display if (ship.traits is not None) else ""  # empty string if no traits
-
-                self.lpane.AddWidget(
-                    ShipItem(self.lpane, ship.ID, (ship.name, shipTrait, counts.get(ship.ID, 0)),
-                             ship.race, ship.graphicID))
-
-            for ID, name, shipID, shipName, booster, timestamp, notes in fitList:
-                ship = sMkt.getItem(shipID)
-
-                if not sMkt.getPublicityByItem(ship):
-                    continue
-
-                shipTrait = ship.traits.display if (ship.traits is not None) else ""  # empty string if no traits
-
-                self.lpane.AddWidget(FitItem(self.lpane, ID, (shipName, shipTrait, name, booster, timestamp, notes), shipID, graphicID=ship.graphicID))
-            if len(ships) == 0 and len(fitList) == 0:
-                self.lpane.AddWidget(PFStaticText(self.lpane, label="No matching results."))
-            self.lpane.RefreshList(doFocus=False)
-        self.lpane.Thaw()
-
         self.raceselect.RebuildRaces(self.RACE_ORDER)
 
         if self.showRacesFilterInStage2Only:
             self.raceselect.Show(False)
             self.Layout()
+        if event.text:
+            self.lpane.AddWidgets(self._searchWidgets(event.text))
+
+    def _searchWidgets(self, query):
+        sMkt = Market.getInstance()
+        sFit = Fit.getInstance()
+        ships = sMkt.searchShips(query)
+        fitList = sFit.searchFits(query)
+        counts = dict(sFit.countAllFitsGroupedByShip()) if ships else {}
+        for ship in ships:
+            trait = ship.traits.display if ship.traits is not None else ''
+            yield ShipItem(self.lpane, ship.ID, (ship.name, trait, counts.get(ship.ID, 0)), ship.race, ship.graphicID)
+
+        # Look up hulls and their traits once, preserving the fit service's order.
+        hulls = {ship.ID: ship for ship in sMkt.getItems({row[2] for row in fitList}, eager='traits')
+                 if sMkt.getPublicityByItem(ship)} if fitList else {}
+        for ID, name, shipID, shipName, booster, timestamp, notes in fitList:
+            ship = hulls.get(shipID)
+            if ship is None:
+                continue
+            trait = ship.traits.display if ship.traits is not None else ''
+            yield FitItem(self.lpane, ID, (shipName, trait, name, booster, timestamp, notes), shipID, graphicID=ship.graphicID)
+        if not ships and not fitList:
+            yield PFStaticText(self.lpane, label="No matching results.")
 
     def importStage(self, event):
         """
         The import stage handles both displaying fits after importing as well as displaying recent fits. todo: need to
         reconcile these two better into a more uniform function, right now hacked together to get working
         """
+        self.navpanel.searchTimer.Stop()
         self.lpane.ShowLoading(False)
 
         self.navpanel.ShowNewFitButton(False)
@@ -370,33 +368,19 @@ class ShipBrowser(wx.Panel):
         fits = event.fits
 
         self.lastdata = fits
-        self.lpane.Freeze()
         self.lpane.RemoveAllChildren()
-
-        if fits:
-            for fit in fits:
-                shipItem = fit[3]
-                shipTrait = shipItem.traits.display if (shipItem.traits is not None) else ""
-
-                self.lpane.AddWidget(FitItem(
-                    self.lpane,
-                    fit[0],
-                    (
-                        shipItem.name,
-                        shipTrait,
-                        fit[1],
-                        False,
-                        fit[2],
-                        fit[4]
-                    ),
-                    shipItem.ID,
-                    graphicID=shipItem.graphicID
-                ))
-            self.lpane.RefreshList(doFocus=False)
-        self.lpane.Thaw()
 
         self.raceselect.RebuildRaces(self.RACE_ORDER)
 
         if self.showRacesFilterInStage2Only:
             self.raceselect.Show(False)
             self.Layout()
+        if fits:
+            self.lpane.AddWidgets(self._importWidgets(fits))
+
+    def _importWidgets(self, fits):
+        for fit in fits:
+            ship = fit[3]
+            trait = ship.traits.display if ship.traits is not None else ''
+            yield FitItem(self.lpane, fit[0], (ship.name, trait, fit[1], False, fit[2], fit[4]),
+                          ship.ID, graphicID=ship.graphicID)

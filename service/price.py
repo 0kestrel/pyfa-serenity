@@ -20,7 +20,7 @@
 
 import queue
 import threading
-import timeit
+from time import monotonic
 from itertools import chain
 
 import math
@@ -29,13 +29,27 @@ from logbook import Logger
 
 from eos import db
 from eos.const import SYNCHRONIZER_SETS
-from eos.saveddata.price import PriceStatus
+from eos.saveddata.price import Price as SavedPrice, PriceStatus
 from service.fit import Fit
 from service.market import Market
-from service.network import TimeoutError
+from service.network import AccessDisabled, Network, TimeoutError
 
 
 pyfalog = Logger(__name__)
+
+
+class Quote:
+    """Worker-local result. Never pass an ORM instance to a price source."""
+    def __init__(self, typeID):
+        self.typeID = typeID
+        self.status = PriceStatus.initialized
+        self.price = 0
+        self.source = None
+        self.system = None
+
+    def update(self, status, price=0):
+        self.status = status
+        self.price = price
 
 
 class Price:
@@ -52,8 +66,16 @@ class Price:
     sources = {}
 
     def __init__(self):
-        # Start price fetcher
-        self.priceWorkerThread = PriceWorkerThread()
+        # All mutable state except the Queue lives on the wx thread. A typeID
+        # stays in _waiting from first submission through delivery on wx.
+        self._generation = 0
+        self._cache = {}
+        self._waiting = {}
+        self._pending = {}
+        self._cancelled = threading.Event()
+        self._market = None
+        self.syncMarket()
+        self.priceWorkerThread = PriceWorkerThread(self._deliver)
         self.priceWorkerThread.daemon = True
         self.priceWorkerThread.start()
 
@@ -67,136 +89,162 @@ class Price:
             cls.instance = Price()
         return cls.instance
 
+    def syncMarket(self, clear=False):
+        options = Fit.getInstance().serviceFittingOptions
+        market = options['priceSource'], options['priceSystem']
+        if market == self._market and not clear:
+            return
+        # Legacy rows have no market identity. Never label them as the new market.
+        if clear or options['priceCacheMarket'] != market:
+            db.clearPrices()
+            options['priceCacheMarket'] = market
+            options['priceCacheOrigins'] = {}
+            # Persist before accepting any new rows, even if the app later crashes.
+            options.save()
+        self._market = market
+        self.origins = options['priceCacheOrigins']
+        self._cancelled.set()
+        self._cancelled = threading.Event()
+        self._generation += 1
+        self._cache.clear()
+        self._pending.clear()
+        self._waiting.clear()
+
+    @property
+    def market(self):
+        return self._market
+
+    @staticmethod
+    def enabled():
+        return Network.getInstance().is_enabled(Network.PRICES)
+
     @classmethod
-    def fetchPrices(cls, prices, fetchTimeout, validityOverride):
-        """Fetch all prices passed to this method"""
-
-        # Dictionary for our price objects
-        priceMap = {}
-        # Check all provided price objects, and add those we want to update to
-        # dictionary
-        for price in prices:
-            if not price.isValid(validityOverride):
-                priceMap[price.typeID] = price
-
-        if not priceMap:
-            return
-
-        # Compose list of items we're going to request
-        for typeID in tuple(priceMap):
-            # Get item object
-            item = db.getItem(typeID)
-            # We're not going to request items only with market group, as our current market
-            # sources do not provide any data for items not on the market
-            if item is None:
-                continue
-            if not item.marketGroupID:
-                priceMap[typeID].update(PriceStatus.notSupported)
-                del priceMap[typeID]
-                continue
-
-        if not priceMap:
-            return
-
-        sFit = Fit.getInstance()
-
-        if len(cls.sources.keys()) == 0:
-            pyfalog.warn('No price source can be found')
-            return
-
-        # attempt to find user's selected price source, otherwise get first one
-        sourceAll = list(cls.sources.keys())
-        sourcePrimary = sFit.serviceFittingOptions["priceSource"] if sFit.serviceFittingOptions["priceSource"] in sourceAll else sourceAll[0]
-        # When we have picked primary source, make sure to include only sources from the same group to avoid fetching
-        # tranquility data for serenity or vice versa
-        sourceAll = list(n for n, s in cls.sources.items() if s.group == cls.sources[sourcePrimary].group)
-
-        # Format: {source name: timeout weight}
-        sources = {sourcePrimary: len(sourceAll)}
-        for source in sourceAll:
-            if source == sourcePrimary:
-                continue
-            sources[source] = min(sources.values()) - 1
-
-        # Record timeouts as it will affect our final decision
-        timedOutSources = {}
-
-        remainingTime = fetchTimeout
-
-        for source in sorted(sources, key=sources.get, reverse=True):
-            timeBefore = timeit.default_timer()
-            pyfalog.info('Trying {}'.format(source))
-            timedOutSources[source] = False
-            # Time we allocate for a source depends on source weight and remaining time
-            sourceFetchTimeout = remainingTime * sources[source] / sum(sources.values())
+    def fetchPrices(cls, typeIDs, market, fetchTimeout, cancelled=None):
+        """Fetch worker-local quotes within one monotonic deadline."""
+        primary, system = market
+        results = {key: Quote(key) for key in typeIDs}
+        if primary not in cls.sources or system not in cls.systemsList:
+            return results
+        selected = cls.sources[primary]
+        sources = [selected] + [s for s in cls.sources.values() if s != selected and s.group == selected.group]
+        missing = results.copy()
+        deadline = monotonic() + fetchTimeout
+        failure = PriceStatus.fetchTimeout
+        for index, source in enumerate(sources):
+            remaining = deadline - monotonic()
+            if not missing or remaining <= 0:
+                break
+            if (cancelled is not None and cancelled.is_set()) or not cls.enabled():
+                return results
+            for quote in missing.values():
+                quote.source, quote.system = source.name, system
             try:
-                sourceCls = cls.sources.get(source)
-                sourceCls(priceMap, cls.systemsList[sFit.serviceFittingOptions["priceSystem"]], sourceFetchTimeout)
+                # Descending weights n, n-1, ... 1, reusing unspent time.
+                source(missing, cls.systemsList[system], remaining * 2 / (len(sources) - index + 1))
+                failure = PriceStatus.fetchFail
+            except AccessDisabled:
+                return results
             except TimeoutError:
-                pyfalog.warning("Price fetch timeout for source {}".format(source))
-                timedOutSources[source] = True
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                pyfalog.warn('Failed to fetch prices from price source {}: {}'.format(source, e))
-            # Sources remove price map items as they fetch info, if none remain then we're done
-            if not priceMap:
-                break
-            timeAfter = timeit.default_timer()
-            # Remove source so it doesn't affect time weights of sources we're going to use next
-            del sources[source]
-            remainingTime -= timeAfter - timeBefore
-            # No time remaining (should not happen) - mark remaining sources as timeout
-            if remainingTime <= 0:
-                for source in sources:
-                    timedOutSources[source] = True
-                break
+                pyfalog.warning('Price fetch timeout for {}', source.name)
+            except Exception as exc:
+                failure = PriceStatus.fetchFail
+                pyfalog.warning('Price fetch failed for {}: {}', source.name, type(exc).__name__)
+        for quote in missing.values():
+            quote.update(failure)
+        return results
 
-
-        # If we get to this point, then we've failed to get price with all our sources
-        # If all sources failed due to timeouts, set one status
-        if all(to is True for to in timedOutSources.values()):
-            for typeID in priceMap.keys():
-                priceMap[typeID].update(PriceStatus.fetchTimeout)
-        # If some sources failed due to any other reason, then it's definitely not network
-        # timeout and we just set another status
-        else:
-            for typeID in priceMap.keys():
-                priceMap[typeID].update(PriceStatus.fetchFail)
+    def cached(self, item):
+        # Item.price creates and flushes a DB row on every miss, even offline.
+        if item.ID not in self._cache:
+            price = db.getPrice(item.ID) or SavedPrice(item.ID)
+            if not item.marketGroupID and price.status != PriceStatus.notSupported:
+                price.update(PriceStatus.notSupported)
+            self._cache[item.ID] = price
+        return self._cache[item.ID]
 
     def getPriceNow(self, objitem):
         """Get price for provided typeID"""
         sMkt = Market.getInstance()
         item = sMkt.getItem(objitem)
 
-        return item.price.price
+        return self.cached(item).price
 
     def getPrices(self, objitems, callback, fetchTimeout=30, waitforthread=False, validityOverride=None):
-        """Get prices for multiple typeIDs"""
-        requests = []
-        sMkt = Market.getInstance()
-        for objitem in objitems:
-            item = sMkt.getItem(objitem)
-            requests.append(item.price)
+        """Return whether network work is pending; always deliver once on wx.
 
-        def cb():
+        A column (waitforthread) also schedules missing prices: the stats panel
+        may be hidden, so there may be no other producer to wait for.
+        """
+        self.syncMarket()
+        sMkt = Market.getInstance()
+        requests = [self.cached(sMkt.getItem(obj)) for obj in objitems]
+        generation = self._generation
+        needed = {p.typeID for p in requests if p.status != PriceStatus.notSupported and
+                  (validityOverride == 0 or not p.isValid(validityOverride))} if self.enabled() else set()
+
+        def cb(typeID=None):
+            needed.discard(typeID)
+            if needed or generation != self._generation:
+                return
             try:
                 callback(requests)
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as e:
-                pyfalog.critical("Execution of callback from getPrices failed.")
-                pyfalog.critical(e)
-            db.commit()
+            except Exception:
+                pyfalog.exception('Price callback failed')
 
-        if waitforthread:
-            self.priceWorkerThread.setToWait(requests, cb)
-        else:
-            self.priceWorkerThread.trigger(requests, cb, fetchTimeout, validityOverride)
+        if not needed:
+            wx.CallAfter(cb)
+            return False
+        schedule = not self._pending
+        for key in needed:
+            if key not in self._waiting:
+                self._pending[key] = fetchTimeout
+                self._waiting[key] = []
+            self._waiting[key].append(cb)
+        if schedule and self._pending:
+            wx.CallAfter(self._dispatch, generation)
+        return True
+
+    def _dispatch(self, generation):
+        if generation != self._generation or not self._pending:
+            return
+        batch = tuple(self._pending)
+        timeout = min(self._pending.values())
+        self._pending.clear()
+        self.priceWorkerThread.queue.put((generation, self.market, batch, timeout, self._cancelled))
+
+    def _deliver(self, generation, batch, results):
+        self.syncMarket()
+        if generation != self._generation:
+            return
+        listeners = [(key, self._waiting.pop(key, ())) for key in batch]
+        changed = False
+        origins = {}
+        try:
+            for key, quote in results.items():
+                if quote.status == PriceStatus.initialized:
+                    continue
+                price = self._cache[key]
+                price.update(quote.status, quote.price)
+                if quote.status == PriceStatus.fetchSuccess:
+                    origins[key] = (quote.source, quote.system)
+                db.add(price)
+                changed = True
+            if changed:
+                db.commit()
+                self.origins.update(origins)
+        except Exception:
+            # db.commit() rolls back. Do not let detached results become cache hits.
+            for key in batch:
+                self._cache.pop(key, None)
+            pyfalog.exception('Unable to commit price batch')
+        finally:
+            for key, callbacks in listeners:
+                for cb in callbacks:
+                    cb(key)
 
     def clearPriceCache(self):
         pyfalog.debug("Clearing Prices")
-        db.clearPrices()
+        self.syncMarket(clear=True)
 
     def findCheaperReplacements(self, items, callback, fit=None, fetchTimeout=10):
         sMkt = Market.getInstance()
@@ -221,8 +269,8 @@ class Price:
             # Decide what we are going to replace
             replacementsCheaper = {}  # Items which should be replaced
             for replacee, replacers in replacementsAll.items():
-                replacer = min(replacers, key=lambda i: i.price.price or math.inf)
-                if (replacer.price.price or math.inf) < (replacee.price.price or math.inf):
+                replacer = min(replacers, key=lambda i: self.cached(i).price or math.inf)
+                if (self.cached(replacer).price or math.inf) < (self.cached(replacee).price or math.inf):
                     replacementsCheaper[replacee] = replacer
             try:
                 callback(replacementsCheaper)
@@ -237,50 +285,39 @@ class Price:
         self.getPrices(itemsToFetch, makeCheapMapCb, fetchTimeout=fetchTimeout, validityOverride=validityOverride)
 
 
-
-
 class PriceWorkerThread(threading.Thread):
 
-    def __init__(self):
-        threading.Thread.__init__(self)
-        self.name = "PriceWorker"
+    def __init__(self, deliver):
+        super().__init__(name='PriceWorker')
+        self.deliver = deliver
         self.queue = queue.Queue()
-        self.wait = {}
-        self.running = True
-        pyfalog.debug("Initialize PriceWorkerThread.")
+        self.stopping = threading.Event()
 
     def run(self):
-        queue = self.queue
         while True:
-            if not self.running:
-                break
-            # Grab our data
-            callback, requests, fetchTimeout, validityOverride = queue.get()
-
-            # Grab prices, this is the time-consuming part
-            if len(requests) > 0:
-                Price.fetchPrices(requests, fetchTimeout, validityOverride)
-
-            wx.CallAfter(callback)
-            queue.task_done()
-
-            # After we fetch prices, go through the list of waiting items and call their callbacks
-            for price in requests:
-                callbacks = self.wait.pop(price.typeID, None)
-                if callbacks:
-                    for callback in callbacks:
-                        wx.CallAfter(callback)
-
-    def trigger(self, prices, callbacks, fetchTimeout, validityOverride):
-        self.queue.put((callbacks, prices, fetchTimeout, validityOverride))
-
-    def setToWait(self, prices, callback):
-        for price in prices:
-            callbacks = self.wait.setdefault(price.typeID, [])
-            callbacks.append(callback)
+            job = self.queue.get()
+            try:
+                if job is None or self.stopping.is_set():
+                    return
+                generation, market, batch, timeout, cancelled = job
+                if cancelled.is_set():
+                    continue
+                try:
+                    results = Price.fetchPrices(batch, market, timeout, cancelled)
+                except Exception:
+                    pyfalog.exception('Price worker failed')
+                    results = {}
+                if not self.stopping.is_set() and not cancelled.is_set():
+                    try:
+                        wx.CallAfter(self.deliver, generation, batch, results)
+                    except (AssertionError, RuntimeError):
+                        return  # wx was torn down during the last network request
+            finally:
+                self.queue.task_done()
 
     def stop(self):
-        self.running = False
+        self.stopping.set()
+        self.queue.put(None)
 
 
 # Import market sources only to initialize price source modules, they register on their own

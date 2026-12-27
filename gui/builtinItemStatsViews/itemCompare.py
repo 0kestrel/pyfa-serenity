@@ -1,5 +1,7 @@
 # noinspection PyPackageRequirements
 import wx
+import config
+from eos.saveddata.price import PriceStatus
 from gui.utils.dark import bindBackgroundToTheme, highlightColor
 
 from .helpers import AutoListCtrl
@@ -17,10 +19,6 @@ def defaultSort(item):
 
 class ItemCompare(wx.Panel):
     def __init__(self, parent, stuff, item, items, context=None):
-        # Start dealing with Price stuff to get that thread going
-        sPrice = ServicePrice.getInstance()
-        sPrice.getPrices(items, self.UpdateList, fetchTimeout=90)
-
         wx.Panel.__init__(self, parent)
         bindBackgroundToTheme(self, wx.SYS_COLOUR_BTNFACE)
         mainSizer = wx.BoxSizer(wx.VERTICAL)
@@ -86,6 +84,8 @@ class ItemCompare(wx.Panel):
 
         mainSizer.Add(bSizer, 0, wx.ALIGN_RIGHT)
 
+        self.prices = ServicePrice.getInstance()
+        self.prices.getPrices(self.items, self.UpdateList, fetchTimeout=90)
         self.PopulateList()
 
         self.toggleViewBtn.Bind(wx.EVT_TOGGLEBUTTON, self.ToggleViewMode)
@@ -130,6 +130,8 @@ class ItemCompare(wx.Panel):
 
     def UpdateList(self, items=None):
         # We do nothing with `items`, but it gets returned by the price service thread
+        if not self or not self.paramList:
+            return
         self.Freeze()
         self.paramList.ClearAll()
         self.PopulateList()
@@ -137,17 +139,13 @@ class ItemCompare(wx.Panel):
         self.paramList.resizeLastColumn(100)
 
     def RefreshValues(self, event):
-        self.UpdateList()
+        self.prices.getPrices(self.items, self.UpdateList, fetchTimeout=90, validityOverride=0)
         event.Skip()
 
     def ToggleViewMode(self, event):
         self.toggleView *= -1
         self.UpdateList()
         event.Skip()
-
-    def processPrices(self, prices):
-        for i, price in enumerate(prices):
-            self.paramList.SetItem(i, len(self.attrs) + 1, formatAmount(price.value, 3, 3, 9, currency=True))
 
     def PopulateList(self, sort=None):
 
@@ -170,7 +168,7 @@ class ItemCompare(wx.Panel):
                 except IndexError:
                     # Price
                     if sort == len(self.attrs) + 1:
-                        func = lambda i: i.price.price if i.price.price != 0 else float("Inf")
+                        func = lambda i: self.prices.cached(i).price or float("Inf")
                     # Something else
                     else:
                         self.sortReverse = False
@@ -207,7 +205,11 @@ class ItemCompare(wx.Panel):
                     self.paramList.SetItem(i, x + 1, valueUnit)
 
             # Add prices
-            self.paramList.SetItem(i, len(self.attrs) + 1, formatAmount(item.price.price, 3, 3, 9, currency=True) if item.price.price else "")
+            price = self.prices.cached(item)
+            text = formatAmount(price.price, 3, 3, 9, currency=True) if price.price else '—'
+            if price.price and (price.status != PriceStatus.fetchSuccess or not price.isValid()):
+                text += ' (过期)' if config.language == 'zh_CN' else ' (stale)'
+            self.paramList.SetItem(i, len(self.attrs) + 1, text)
             if item.name in self.highlightedNames:
                 toHighlight.append(i)
 

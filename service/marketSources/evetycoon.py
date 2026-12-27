@@ -17,10 +17,12 @@
 # along with pyfa.  If not, see <http://www.gnu.org/licenses/>.
 # =============================================================================
 
+from math import isfinite
+from time import monotonic
 from logbook import Logger
 
 from eos.saveddata.price import PriceStatus
-from service.network import Network
+from service.network import Network, TimeoutError
 from service.price import Price
 
 pyfalog = Logger(__name__)
@@ -40,7 +42,7 @@ class EveTycoon:
 
     def __init__(self, priceMap, system, fetchTimeout):
         # Try selected system first
-        self.fetchPrices(priceMap, max(2 * fetchTimeout / 3, 2), system)
+        self.fetchPrices(priceMap, fetchTimeout, system)
 
     @staticmethod
     def fetchPrices(priceMap, fetchTimeout, system=None):
@@ -49,14 +51,18 @@ class EveTycoon:
         baseurl = 'https://evetycoon.com/api/v1/market/stats'
         network = Network.getInstance()
         # Cycle through all types we've got from request
+        deadline = monotonic() + fetchTimeout
         for typeID in tuple(priceMap):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
             url = f'{baseurl}/{regionID}/{typeID}'
-            resp = network.get(url=url, params={'locationId': stationID}, type=network.PRICES, timeout=fetchTimeout)
+            resp = network.get(url=url, params={'locationId': stationID}, type=network.PRICES, budget=remaining)
             if resp.status_code != 200:
                 continue
-            price = resp.json()['sellAvgFivePercent']
+            price = float(resp.json()['sellAvgFivePercent'])
             # Price is 0 - no data
-            if price == 0:
+            if not isfinite(price) or price <= 0:
                 continue
             priceMap[typeID].update(PriceStatus.fetchSuccess, price)
             del priceMap[typeID]

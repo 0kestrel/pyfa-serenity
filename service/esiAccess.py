@@ -1,7 +1,8 @@
 # noinspection PyPackageRequirements
-from collections import namedtuple
+from concurrent.futures import Future
+from threading import Lock
+from sqlite3 import Error as SQLiteError
 
-import requests
 from logbook import Logger
 import uuid
 import time
@@ -12,12 +13,12 @@ import hashlib
 import json
 import os
 import datetime
-from service.const import EsiSsoMode, EsiEndpoints
-from service.settings import EsiSettings, NetworkSettings
+from service.const import EsiEndpoints
+from service.settings import EsiSettings
+from service.network import Network, check_access, request_http
 
 from datetime import timedelta
 
-from requests import Session
 from urllib.parse import urlencode
 
 pyfalog = Logger(__name__)
@@ -39,7 +40,7 @@ class APIException(Exception):
     def __init__(self, url, code, json_response):
         self.url = url
         self.status_code = code
-        self.response = json_response
+        self.response = json_response if isinstance(json_response, dict) else {}
         super(APIException, self).__init__(str(self))
 
 
@@ -75,60 +76,78 @@ class APIException(Exception):
         return None
 
 
-class EsiAccess:
-    server_meta = {}
+class _SsoDocuments:
+    """Share only public documents, never a session, login state or bearer token."""
 
     def __init__(self):
+        self.lock = Lock()
+        self.pending = {}
+        self.cache = {}
+
+    def get(self, server, url, field):
+        check_access(Network.EVE)
+        key = (server.name, url)
+        with self.lock:
+            expiry, document = self.cache.get(key, (0, None))
+            if expiry > time.monotonic():
+                return document
+            future = self.pending.get(key)
+            first = future is None
+            if first:
+                self.pending[key] = future = Future()
+        if not first:
+            return future.result()
+        try:
+            document = self._load(url)
+            if not isinstance(document, dict) or not document.get(field):
+                raise GenericSsoError('Invalid SSO metadata.')
+            with self.lock:
+                self.cache[key] = (time.monotonic() + 3600, document)
+            future.set_result(document)
+            return document
+        except Exception as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                self.pending.pop(key, None)
+
+    @staticmethod
+    def _load(url):
         from requests_cache import CachedSession
+        try:
+            with CachedSession(os.path.join(config.savePath, config.ESI_CACHE), backend='sqlite',
+                               cache_control=True, expire_after=timedelta(days=1), stale_if_error=True) as session:
+                response = request_http('GET', url, Network.EVE, session=session)
+        except (ValueError, SQLiteError, OverflowError):
+            # Some Serenity responses contain dates that requests-cache cannot parse.
+            response = request_http('GET', url, Network.EVE)
+        return EsiAccess._after_request(response).json()
 
+
+class EsiAccess:
+    def __init__(self, server_base=None, documents=None):
         self.settings = EsiSettings.getInstance()
-        self.default_server_name = self.settings.get('server')
-        self.default_server_base = config.supported_servers[self.default_server_name]
-        # session request stuff
-        self._session = Session()
-        self._basicHeaders = {
-            'Accept': 'application/json',
-            'User-Agent': (
-                'pyfa v{}'.format(config.version)
-            )
-        }
-        self._session.headers.update(self._basicHeaders)
-        self._session.proxies = NetworkSettings.getInstance().getProxySettingsInRequestsFormat()
-
-        self.mem_cached_session = {}
-
-        # Set up cached session. This is only used for SSO meta data for now, but can be expanded to actually handle
-        # various ESI caching (using ETag, for example) in the future
-        self.cached_session = CachedSession(
-            os.path.join(config.savePath, config.ESI_CACHE),
-            backend="sqlite",
-            cache_control=True,                # Use Cache-Control headers for expiration, if available
-            expire_after=timedelta(days=1),    # Otherwise expire responses after one day
-            stale_if_error=True,               # In case of request errors, use stale cache data if possible
-        )
-        self.cached_session.headers.update(self._basicHeaders)
-        self.cached_session.proxies = NetworkSettings.getInstance().getProxySettingsInRequestsFormat()
-        self.init(self.default_server_base)
+        self._documents = documents or _SsoDocuments()
+        self.init(server_base or config.supported_servers[self.settings.get('server')])
 
     def init(self, server_base):
+        # Selecting a server is a local operation; public ESI endpoints need no SSO.
         self.server_base: config.ApiServer = server_base
-        self.server_name = self.server_base.name
-        try:
-            meta_call = self.cached_session.get("https://%s/.well-known/oauth-authorization-server" % self.server_base.sso)
-        except:
-            # The http data of expire_after in evepc.163.com is -1
-            meta_call = requests.get("https://%s/.well-known/oauth-authorization-server" % self.server_base.sso)
 
-        meta_call.raise_for_status()
-        self.server_meta = meta_call.json()
+    @property
+    def server_name(self):
+        return self.server_base.name
 
-        try:
-            jwks_call = self.cached_session.get(self.server_meta["jwks_uri"])
-        except:
-            jwks_call = requests.get(self.server_meta["jwks_uri"])
+    @property
+    def server_meta(self):
+        server = self.server_base
+        url = 'https://%s/.well-known/oauth-authorization-server' % server.sso
+        return self._documents.get(server, url, 'token_endpoint')
 
-        jwks_call.raise_for_status()
-        self.jwks = jwks_call.json()
+    @property
+    def jwks(self):
+        return self._documents.get(self.server_base, self.server_meta['jwks_uri'], 'keys')
 
     @property
     def sso_url(self):
@@ -153,10 +172,13 @@ class EsiAccess:
     @staticmethod
     def update_token(char, tokenResponse):
         """ helper function to update token data from SSO response """
-        char.accessToken = tokenResponse['access_token']
-        char.accessTokenExpires = datetime.datetime.fromtimestamp(time.time() + tokenResponse['expires_in'])
+        expires = datetime.datetime.fromtimestamp(time.time() + tokenResponse['expires_in'])
+        access = tokenResponse['access_token']
+        if not isinstance(access, str) or not access:
+            raise GenericSsoError('Missing access token.')
         if 'refresh_token' in tokenResponse:
             char.refreshToken = config.cipher.encrypt(tokenResponse['refresh_token'].encode())
+        char.accessToken, char.accessTokenExpires = access, expires
 
     def get_login_uri(self, redirect=None):
         self.state = str(uuid.uuid4())
@@ -219,18 +241,13 @@ class EsiAccess:
         decoded_jwt = self.validate_eve_jwt(json_res['access_token'])
         return json_res, decoded_jwt
 
-    def refresh(self, ssoChar):
-        # todo: properly handle invalid refresh token
+    def refresh_token(self, encrypted_token):
         values = {
             "grant_type": "refresh_token",
-            "refresh_token": config.cipher.decrypt(ssoChar.refreshToken).decode(),
+            "refresh_token": config.cipher.decrypt(encrypted_token).decode(),
             "client_id": self.client_id,
         }
-
-        res = self.token_call(values)
-        json_res = res.json()
-        self.update_token(ssoChar, json_res)
-        return json_res
+        return self.token_call(values).json()
 
     def token_call(self, values):
         headers = {
@@ -238,18 +255,11 @@ class EsiAccess:
             "Host": self.server_base.sso,
         }
 
-        res = self._session.post(
-            self.server_meta["token_endpoint"],
-            data=values,
-            headers=headers,
-        )
-
+        res = request_http('POST', self.oauth_token, Network.EVE, data=values, headers=headers,
+                           allow_redirects=False)
         if res.status_code != 200:
-            raise APIException(
-                self.server_meta["token_endpoint"],
-                res.status_code,
-                res.json()
-            )
+            # Do not include gateway pages, echoed OAuth codes or tokens in errors.
+            raise APIException(res.url, res.status_code, {'error': 'SSO token request failed.'})
 
         return res
 
@@ -269,14 +279,9 @@ class EsiAccess:
         from jose import jwt
         from jose.exceptions import ExpiredSignatureError, JWTError, JWTClaimsError
 
-        try:
-            jwk_sets = self.jwks["keys"]
-        except KeyError as e:
-            raise GenericSsoError("Something went wrong when retrieving the JWK set. The returned "
-                  "payload did not have the expected key {}. \nPayload returned "
-                  "from the SSO looks like: {}".format(e, self.jwks))
-
-        jwk_set = next((item for item in jwk_sets if item["alg"] == "RS256"))
+        jwk_set = next((item for item in self.jwks['keys'] if item.get('alg') == 'RS256'), None)
+        if jwk_set is None:
+            raise GenericSsoError('Invalid SSO signing keys.')
 
         try:
             return jwt.decode(
@@ -295,29 +300,12 @@ class EsiAccess:
             raise GenericSsoError("The issuer claim was not from login.eveonline.com or "
                 "https://login.eveonline.com: {}".format(str(e)))
 
-    def _before_request(self, ssoChar):
-        if ssoChar:
-            self.init(config.supported_servers[ssoChar.server])
-        else:
-            self.init(self.default_server_base)
-
-        self._session.headers.clear()
-        self._session.headers.update(self._basicHeaders)
-        if ssoChar is None:
-            return
-
-        if ssoChar.is_token_expired():
-            pyfalog.info("Refreshing token for {}".format(ssoChar.characterName))
-            self.refresh(ssoChar)
-
-        if ssoChar.accessToken is not None:
-            self._session.headers.update(self.get_oauth_header(ssoChar.accessToken))
-
-    def _after_request(self, resp):
+    @staticmethod
+    def _after_request(resp):
         if "warning" in resp.headers:
-            pyfalog.warn("{} - {}".format(resp.headers["warning"], resp.url))
+            pyfalog.warn('ESI returned a warning (HTTP {}).', resp.status_code)
 
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             # 网关返回的 502/504 常常是 HTML 而不是 JSON，resp.json() 会直接抛
             # ValueError，把真正的状态码盖掉。降级成文本摘要。
             try:
@@ -332,27 +320,27 @@ class EsiAccess:
 
         return resp
 
+    def _request(self, method, char, endpoint, params, data=None):
+        server = self.server_base if char is None else config.supported_servers[char.server]
+        headers = {'Accept': 'application/json'}
+        if char is not None:
+            if not char.accessToken:
+                raise GenericSsoError('Missing ESI access token.')
+            headers.update(self.get_oauth_header(char.accessToken))
+        if method == 'POST':
+            headers['Content-Type'] = 'application/json'
+        url = 'https://{}{}?datasource={}'.format(server.esi, endpoint.format(**params), server.name.lower())
+        return self._after_request(request_http(method, url, Network.EVE, headers=headers, data=data,
+                                                allow_redirects=method == 'GET'))
+
     def get(self, ssoChar, endpoint, **kwargs):
-        self._before_request(ssoChar)
-        endpoint = endpoint.format(**kwargs)
-        return self._after_request(self._session.get("{}{}?datasource={}".format(self.esi_url, endpoint, self.server_name.lower())))
+        return self._request('GET', ssoChar, endpoint, kwargs)
 
     def post(self, ssoChar, endpoint, json, **kwargs):
-        self._before_request(ssoChar)
-        endpoint = endpoint.format(**kwargs)
-        # body 用 data= 传（保持上游行为），但显式声明 Content-Type。
-        # 实测国服对 data=/json= 都无所谓（唯一导致 500 的变量是 flag 类型），
-        # 这里只是把 spec 里 consumes: application/json 的要求写明确，
-        # 免得将来某个网关按 Content-Type 分流时踩坑。
-        headers = {'Content-Type': 'application/json'}
-        return self._after_request(self._session.post(
-            "{}{}?datasource={}".format(self.esi_url, endpoint, self.server_name.lower()),
-            data=json, headers=headers))
+        return self._request('POST', ssoChar, endpoint, kwargs, data=json)
 
     def delete(self, ssoChar, endpoint, **kwargs):
-        self._before_request(ssoChar)
-        endpoint = endpoint.format(**kwargs)
-        return self._after_request(self._session.delete("{}{}?datasource={}".format(self.esi_url, endpoint, self.server_name.lower())))
+        return self._request('DELETE', ssoChar, endpoint, kwargs)
 
     # todo: move these off to another class which extends this one. This class should only handle the low level
     # authentication and

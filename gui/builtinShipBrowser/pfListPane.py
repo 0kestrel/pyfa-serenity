@@ -17,6 +17,8 @@
 # along with pyfa.  If not, see <http://www.gnu.org/licenses/>.
 # =============================================================================
 
+from time import perf_counter
+
 # noinspection PyPackageRequirements
 import wx
 from gui.utils.dark import bindBackgroundToTheme
@@ -29,6 +31,12 @@ class PFListPane(wx.ScrolledWindow):
 
         self._wList = []
         self.itemsHeight = 1
+        self._contentHeight = 0
+        self._rowWidth = 0
+        self._pendingRows = None
+        self._batchTimer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._appendBatch, self._batchTimer)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._onDestroy)
 
         bindBackgroundToTheme(self)
 
@@ -116,6 +124,39 @@ class PFListPane(wx.ScrolledWindow):
             widget.Reparent(self)
         self._wList.append(widget)
 
+    def AddWidgets(self, widgets):
+        """Consume a lazy widget iterator on the UI thread, yielding between batches."""
+        self._pendingRows = iter(widgets)
+        self._appendBatch()
+
+    def _appendBatch(self, event=None):
+        if self._pendingRows is None or self.IsBeingDeleted():
+            return
+        start = len(self._wList)
+        deadline = perf_counter() + 0.010
+        # Freezing the entire pane here traverses every old control on each append.
+        for _ in range(24):
+            widget = next(self._pendingRows, None)
+            if widget is None:
+                self._pendingRows = None
+                break
+            self.AddWidget(widget)
+            if len(self._wList) - start >= 4 and perf_counter() >= deadline:
+                break
+        self.RefreshList(start=start)
+        if self._pendingRows is not None:
+            # A one-shot timer allows paint/input to run even on a busy wx queue.
+            self._batchTimer.StartOnce(1)
+
+    def _stopBatch(self):
+        self._batchTimer.Stop()
+        self._pendingRows = None
+
+    def _onDestroy(self, event):
+        if event.GetEventObject() is self:
+            self._stopBatch()
+        event.Skip()
+
     def GetWidgetList(self):
         return self._wList
 
@@ -123,20 +164,21 @@ class PFListPane(wx.ScrolledWindow):
     def IsWidgetSelectedByContext(self, widget):
         return False
 
-    def RefreshList(self, doRefresh=False, doFocus=False):
-        maxy = 0
-
+    def RefreshList(self, doRefresh=False, doFocus=False, start=0):
+        # Appending a batch must not reposition or reselect all previous batches.
+        maxy = self._contentHeight if start else 0
         selected = None
-        for i in range(len(self._wList)):
-            iwidth, iheight = self._wList[i].GetSize()
-            xa, ya = self.CalcScrolledPosition((0, maxy))
-            self._wList[i].SetPosition((xa, ya))
+        for i in range(start, len(self._wList)):
+            widget = self._wList[i]
+            self.itemsHeight = widget.GetSize().height
+            widget.SetPosition(self.CalcScrolledPosition((0, maxy)))
             if self.IsWidgetSelectedByContext(i):
-                selected = self._wList[i]
-            maxy += iheight
+                selected = widget
+            maxy += self.itemsHeight
 
+        self._contentHeight = maxy
         self.SetVirtualSize((1, maxy))
-        cwidth, cheight = self.GetVirtualSize()
+        cwidth = self.GetVirtualSize().width
 
         if selected:
             self.ScrollChildIntoView(selected)
@@ -144,12 +186,13 @@ class PFListPane(wx.ScrolledWindow):
         elif doFocus:
             self.SetFocus()
 
-        for i in range(len(self._wList)):
-            iwidth, iheight = self._wList[i].GetSize()
-            self._wList[i].SetSize((cwidth, iheight))
+        if cwidth != self._rowWidth:  # e.g. a scrollbar just appeared
+            start = 0
+            self._rowWidth = cwidth
+        for i in range(start, len(self._wList)):
+            self._wList[i].SetSize((cwidth, self._wList[i].GetSize().height))
             if doRefresh is True:
                 self._wList[i].Refresh()
-            self.itemsHeight = iheight
 
         # This is needed as under GTK wx does not emit scroll up/scroll down
         # events, see issue #1909 for more info
@@ -162,6 +205,9 @@ class PFListPane(wx.ScrolledWindow):
 
     def RemoveAllChildren(self):
         # 由容器统一释放原生窗口及其 Python 包装对象，不逐行覆盖控件内部状态。
+        self._stopBatch()
         self._wList.clear()
         self.DestroyChildren()
+        self._contentHeight = 0
+        self.SetVirtualSize((1, 1))
         self.Scroll(0, 0)

@@ -133,16 +133,20 @@ class PFMarketPref(PreferenceView):
     def onPriceSelection(self, event):
         system = self.chPriceSystem.GetString(self.chPriceSystem.GetSelection())
         self.sFit.serviceFittingOptions["priceSystem"] = system
-
-        fitID = self.mainFrame.getActiveFit()
-
-        self.sFit.refreshFit(fitID)
-        wx.PostEvent(self.mainFrame, GE.FitChanged(fitIDs=(fitID,)))
+        self.refreshPrices()
         event.Skip()
 
     def onPricesSourceSelection(self, event):
         source = self.chPriceSource.GetString(self.chPriceSource.GetSelection())
         self.sFit.serviceFittingOptions["priceSource"] = source
+        self.refreshPrices()
+        event.Skip()
+
+    def refreshPrices(self):
+        Price.getInstance().syncMarket()
+        fitID = self.mainFrame.getActiveFit()
+        if fitID is not None:
+            wx.PostEvent(self.mainFrame, GE.FitChanged(fitIDs=(fitID,)))
 
     def OnTotalPriceDroneChange(self, event):
         self.priceSettings.set('drones', event.GetInt())

@@ -1,7 +1,7 @@
 import wx
 
 import config
-from eos.db.saveddata.queries import clearPrices, clearDamagePatterns, clearTargetProfiles
+from eos.db.saveddata.queries import clearDamagePatterns, clearTargetProfiles
 from gui.bitmap_loader import BitmapLoader
 from gui.preferenceView import PreferenceView
 from gui.utils import helpers_wxPython as wxHelpers
@@ -106,7 +106,8 @@ class PFGeneralPref(PreferenceView):
     def DeletePrices(self, event):
         question = _t("This is a destructive action that will delete all cached prices out of the database.\nAre you sure you want to do this?")
         if wxHelpers.YesNoDialog(question, _t("Confirm")):
-            clearPrices()
+            from service.price import Price
+            Price.getInstance().clearPriceCache()
 
     def onCBsaveInRoot(self, event):
         # We don't want users to be able to actually change this,

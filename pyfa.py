@@ -52,6 +52,8 @@ parser.add_option("-r", "--root", action="store_true", dest="rootsavedata", help
 parser.add_option("-d", "--debug", action="store_true", dest="debug", help="Set logger to debug level.", default=False)
 parser.add_option("-t", "--title", action="store", dest="title", help="Set Window Title", default=None)
 parser.add_option("-s", "--savepath", action="store", dest="savepath", help="Set the folder for savedata", default=None)
+parser.add_option('--offline-self-test', action='store_true', default=False,
+                  help='Test hidden window startup and shutdown with a dedicated --savepath')
 parser.add_option("-l", "--logginglevel", action="store", dest="logginglevel", help="Set desired logging level [Critical|Error|Warning|Info|Debug]", default="Error")
 parser.add_option("-p", "--profile", action="store", dest="profile_path", help="Set location to save profileing.", default=None)
 parser.add_option("-i", "--language", action="store", dest="language", help="Sets the language for pyfa. Overrides user's saved settings. Format: xx_YY (eg: en_US). If translation doesn't exist, defaults to en_US", default=None)
@@ -59,6 +61,20 @@ parser.add_option("-i", "--language", action="store", dest="language", help="Set
 (options, args) = parser.parse_args()
 
 if __name__ == "__main__":
+    if options.offline_self_test:
+        # Never run this mode on an existing player profile.
+        if not options.savepath or options.rootsavedata or os.path.normcase(os.path.abspath(options.savepath)) == os.path.normcase(os.path.abspath(config.getDefaultSave())):
+            parser.error('Self-test requires a separate --savepath')
+        os.makedirs(options.savepath, exist_ok=True)
+        marker = os.path.join(options.savepath, '.pyfa-self-test')
+        if not os.path.isfile(marker):
+            if os.listdir(options.savepath):
+                parser.error('Self-test requires an empty directory')
+            open(marker, 'x').close()
+        def offline(event, args):
+            if event in ('socket.connect', 'socket.getaddrinfo', 'socket.sendto'):
+                raise RuntimeError('Self-test is offline')
+        sys.addaudithook(offline)
 
     try:
         # first and foremost - check required libraries
@@ -89,6 +105,9 @@ if __name__ == "__main__":
     config.language = options.language
 
     config.defPaths(options.savepath)
+    if options.offline_self_test:
+        from service.settings import NetworkSettings
+        NetworkSettings.getInstance().setAccess(0)
     config.defLogging()
 
     with config.logging_setup:
@@ -127,6 +146,8 @@ if __name__ == "__main__":
 
         from gui.mainFrame import MainFrame
 
+        if options.offline_self_test:
+            MainFrame.Show = lambda self, show=True: False
         mf = MainFrame(options.title)
         ErrorHandler.SetParent(mf)
 
@@ -139,6 +160,14 @@ if __name__ == "__main__":
         except Exception as e:
             pyfalog.warning(f"failed to start ESI token validation thread:\n{e}")
 
+        if options.offline_self_test:
+            def ready():
+                if not (mf.shipBrowser and mf.marketBrowser and mf.statsPane):
+                    sys.exit(2)
+                with open(os.path.join(config.savePath, 'ready.txt'), 'w') as output:
+                    output.write(config.version)
+                wx.CallLater(1200, mf.Close)
+            wx.CallAfter(ready)
         if options.profile_path:
             profile_path = os.path.join(options.profile_path, 'pyfa-{}.profile'.format(datetime.datetime.now().strftime('%Y%m%d_%H%M%S')))
             pyfalog.debug("Starting pyfa with a profiler, saving to {}".format(profile_path))

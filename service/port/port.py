@@ -190,12 +190,12 @@ class Port:
         return True, fit_list
 
     @staticmethod
-    def importFitFromBuffer(bufferStr, activeFit=None):
+    def importFitFromBuffer(bufferStr, activeFit=None, deferDynamic=False):
         # type: (str, object) -> object
         # TODO: catch the exception?
         # activeFit is reserved?, bufferStr is unicode? (assume only clipboard string?
         sFit = svcFit.getInstance()
-        importType, makesNewFits, importData = Port.importAuto(bufferStr, activeFit=activeFit)
+        importType, makesNewFits, importData = Port.importAuto(bufferStr, activeFit=activeFit, deferDynamic=deferDynamic)
 
         if makesNewFits:
             for fit in importData:
@@ -211,7 +211,7 @@ class Port:
         return importType, importData
 
     @classmethod
-    def importAuto(cls, string, path=None, activeFit=None, progress=None):
+    def importAuto(cls, string, path=None, activeFit=None, progress=None, deferDynamic=False):
         lines = string.splitlines()
         # Get first line and strip space symbols of it to avoid possible detection errors
         firstLine = ''
@@ -258,6 +258,8 @@ class Port:
             # Try to import mutated item from network
             dynData = parseDynamicItemString(string)
             if dynData is not None:
+                if deferDynamic:
+                    return 'DynamicItem', False, dynData
                 itemData = fetchDynamicItem(dynData)
                 if itemData is not None:
                     baseItem, mutaplasmidItem, mutations = itemData

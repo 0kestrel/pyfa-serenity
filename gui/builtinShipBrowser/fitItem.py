@@ -101,20 +101,12 @@ class FitItem(SFItem.SFBrowserItem):
         self.renameBtn = self.toolbar.AddButton(self.renameBmp, _t("Rename"), self.renameBtnCB)
         self.toolbar.AddButton(self.deleteBmp, _t("Delete"), self.deleteBtnCB)
 
-        self.tcFitName = wx.TextCtrl(self, wx.ID_ANY, "%s" % self.fitName, wx.DefaultPosition, (self.editWidth, -1),
-                                     wx.TE_PROCESS_ENTER)
-
-        if self.shipBrowser.fitIDMustEditName != self.fitID:
-            self.tcFitName.Show(False)
-        else:
-            self.tcFitName.SetFocus()
-            self.tcFitName.SelectAll()
+        # Like ShipItem, only allocate a native text control for an actual edit.
+        self.tcFitName = None
+        if self.shipBrowser.fitIDMustEditName == self.fitID:
+            self._showNameEditor()
             self.shipBrowser.fitIDMustEditName = -1
-            self.renameBtn.SetBitmap(self.acceptBmp)
 
-        self.tcFitName.Bind(wx.EVT_TEXT_ENTER, self.renameFit)
-        self.tcFitName.Bind(wx.EVT_KILL_FOCUS, self.editLostFocus)
-        self.tcFitName.Bind(wx.EVT_KEY_DOWN, self.editCheckEsc)
         self.mainFrame.Bind(GE.FIT_RENAMED, self.OnFitRename)
 
         self.Bind(wx.EVT_WINDOW_DESTROY, self.OnDestroy)
@@ -227,7 +219,7 @@ class FitItem(SFItem.SFBrowserItem):
             event.Skip()
 
     def copyBtnCB(self):
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.RestoreEditButton()
             return
 
@@ -241,17 +233,24 @@ class FitItem(SFItem.SFBrowserItem):
         wx.PostEvent(self.mainFrame, FitSelected(fitID=fitID))
 
     def renameBtnCB(self):
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.RestoreEditButton()
             self.renameFit()
         else:
-            self.tcFitName.SetValue(self.fitName)
-            self.tcFitName.Show()
-            self.renameBtn.SetBitmap(self.acceptBmp)
-            self.tcFitName.SetFocus()
-            self.tcFitName.SelectAll()
-
+            self._showNameEditor()
             self.Refresh()
+
+    def _showNameEditor(self):
+        if self.tcFitName is None:
+            self.tcFitName = wx.TextCtrl(self, size=(self.editWidth, -1), style=wx.TE_PROCESS_ENTER)
+            self.tcFitName.Bind(wx.EVT_TEXT_ENTER, self.renameFit)
+            self.tcFitName.Bind(wx.EVT_KILL_FOCUS, self.editLostFocus)
+            self.tcFitName.Bind(wx.EVT_KEY_DOWN, self.editCheckEsc)
+        self.tcFitName.ChangeValue(self.fitName)
+        self.tcFitName.Show()
+        self.renameBtn.SetBitmap(self.acceptBmp)
+        self.tcFitName.SetFocus()
+        self.tcFitName.SelectAll()
 
     def renameFit(self, event=None):
         self.tcFitName.Show(False)
@@ -271,7 +270,7 @@ class FitItem(SFItem.SFBrowserItem):
         event.Skip()
 
     def deleteBtnCB(self):
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.RestoreEditButton()
             return
 
@@ -338,7 +337,7 @@ class FitItem(SFItem.SFBrowserItem):
         if self.dragging:
             self.dragging = False
 
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.RestoreEditButton()
         else:
             activeFitID = self.mainFrame.getActiveFit()
@@ -459,7 +458,7 @@ class FitItem(SFItem.SFBrowserItem):
 
         mdc.DrawText(psname, round(self.textStartx), round(self.fitNamey))
 
-        if self.tcFitName.IsShown():
+        if self.tcFitName and self.tcFitName.IsShown():
             self.AdjustControlSizePos(self.tcFitName, self.textStartx, self.toolbarx - self.editWidth - self.padding)
 
 

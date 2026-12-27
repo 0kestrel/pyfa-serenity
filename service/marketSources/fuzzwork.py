@@ -18,6 +18,7 @@
 # =============================================================================
 
 
+from math import isfinite
 from logbook import Logger
 
 from eos.saveddata.price import PriceStatus
@@ -43,10 +44,10 @@ class FuzzworkMarket:
 
     def __init__(self, priceMap, system, fetchTimeout):
         # Try selected system first
-        self.fetchPrices(priceMap, max(2 * fetchTimeout / 3, 2), system)
+        self.fetchPrices(priceMap, 2 * fetchTimeout / 3, system)
         # If price was not available - try globally
         if priceMap:
-            self.fetchPrices(priceMap, max(fetchTimeout / 3, 2))
+            self.fetchPrices(priceMap, fetchTimeout / 3)
 
     @staticmethod
     def fetchPrices(priceMap, fetchTimeout, system=None):
@@ -55,20 +56,22 @@ class FuzzworkMarket:
             params[k] = v
         baseurl = 'https://market.fuzzwork.co.uk/aggregates/'
         network = Network.getInstance()
-        resp = network.get(url=baseurl, type=network.PRICES, params=params, timeout=fetchTimeout)
+        resp = network.get(url=baseurl, type=network.PRICES, params=params, budget=fetchTimeout)
         data = resp.json()
         # Cycle through all types we've got from request
         for typeID, typeData in data.items():
             try:
                 typeID = int(typeID)
                 price = float(typeData['sell']['percentile'])
-            except (KeyError, TypeError):
+            except (KeyError, TypeError, ValueError):
                 continue
             # Fuzzworks returns 0 when there's no data for item
-            if price == 0:
+            if not isfinite(price) or price <= 0:
                 continue
             if typeID not in priceMap:
                 continue
+            if system is None:
+                priceMap[typeID].system = None
             priceMap[typeID].update(PriceStatus.fetchSuccess, price)
             del priceMap[typeID]
 

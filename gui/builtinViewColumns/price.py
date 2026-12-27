@@ -19,6 +19,7 @@
 
 # noinspection PyPackageRequirements
 import wx
+import config
 
 from eos.saveddata.cargo import Cargo
 from eos.saveddata.drone import Drone
@@ -32,15 +33,13 @@ from service.price import Price as ServicePrice
 
 
 def formatPrice(stuff, priceObj):
-    textItems = []
-    if priceObj.price:
-        mult = 1
-        if isinstance(stuff, (Drone, Fighter, Cargo)):
-            mult = stuff.amount
-        textItems.append(formatAmount(priceObj.price * mult, 3, 3, 9, currency=True))
-    if priceObj.status in (PriceStatus.fetchFail, PriceStatus.fetchTimeout):
-        textItems.append("(!)")
-    return " ".join(textItems)
+    if not priceObj.price:
+        return '—'
+    mult = stuff.amount if isinstance(stuff, (Drone, Fighter, Cargo)) else 1
+    text = formatAmount(priceObj.price * mult, 3, 3, 9, currency=True)
+    if priceObj.status != PriceStatus.fetchSuccess or not priceObj.isValid():
+        text += ' (过期)' if config.language == 'zh_CN' else ' (stale)'
+    return text
 
 
 class Price(ViewColumn):
@@ -63,23 +62,28 @@ class Price(ViewColumn):
         if isinstance(stuff, Module) and stuff.isMutated:
             return ""
 
-        priceObj = stuff.item.price
-
-        if not priceObj.isValid():
-            return False
-
+        service = ServicePrice.getInstance()
+        priceObj = service.cached(stuff.item)
+        if priceObj.status != PriceStatus.notSupported and not priceObj.isValid() and service.enabled():
+            self.requestPrice(stuff, service)
         return formatPrice(stuff, priceObj)
 
-    def delayedText(self, mod, display, colItem):
-        sPrice = ServicePrice.getInstance()
+    def requestPrice(self, mod, service):
+        display = self.fittingView
+        item = mod.item
 
-        def callback(item):
-            priceObj = item[0]
-            colItem.SetText(formatPrice(mod, priceObj))
+        def callback(prices):
+            if not display or self not in display.activeColumns or mod.item is not item:
+                return
+            # Rows can move while waiting. Resolve the current row by identity
+            # rather than writing an old ListItem (which also carries styling).
+            for key in ('mods', 'drones', 'fighters', 'cargo', 'implants', 'boosters'):
+                for row, current in enumerate(getattr(display, key, None) or ()):
+                    if current is mod and row < display.GetItemCount():
+                        display.SetItem(row, display.activeColumns.index(self), formatPrice(mod, prices[0]))
+                        return
 
-            display.SetItem(colItem)
-
-        sPrice.getPrices([mod.item], callback, waitforthread=True)
+        service.getPrices([item], callback, waitforthread=True)
 
     def getImageId(self, mod):
         return -1

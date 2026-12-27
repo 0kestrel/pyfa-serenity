@@ -51,7 +51,7 @@ class PFEsiPref(PreferenceView):
 
         rbSizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        self.enforceJwtExpiration.SetValue(self.settings.get("enforceJwtExpiration") or True)
+        self.enforceJwtExpiration.SetValue(self.settings.get("enforceJwtExpiration"))
         self.ssoServer.SetValue(True if self.settings.get("loginMode") == 0 else False)
 
         mainSizer.Add(rbSizer, 0, wx.ALL | wx.EXPAND, 0)
@@ -95,12 +95,17 @@ class PFEsiPref(PreferenceView):
         event.Skip()
 
     def OnServerChange(self, event):
-        # pass
         source = self.chESIserver.GetString(self.chESIserver.GetSelection())
-        esiService = Esi.getInstance()
-        # init servers
-        esiService.init(config.supported_servers[source])
+        esi = Esi.getInstance()
+        if source != self.settings.get('server') and esi.mainFrame._pendingItem:
+            esi.mainFrame._pendingItem = None
+            esi.mainFrame.SetStatusText('')
+        esi.selectServer(config.supported_servers[source])
         self.settings.set("server", source)
+        from gui.esiFittings import EveFittings, ExportToEve
+        for window in (EveFittings, ExportToEve):
+            if window._instance:
+                window._instance.updateCharList()
         event.Skip()
 
     def getImage(self):
